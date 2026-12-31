@@ -132,6 +132,8 @@ class TelemetryStore:
             'vis_richness': 0.0,
             'pitch_norm': 0.0,
             'yaw_spin_ema': 0.0,
+            'hold_attack': 0.0,
+            'hold_use': 0.0,
             'motor': [0.0] * 8,
             'z_h_2d': [0.0, 0.0],
         }
@@ -241,6 +243,8 @@ class TelemetryStore:
                 'vis_richness': round(float(telemetry.vis_richness), 6),
                 'pitch_norm': round(float(telemetry.pitch_norm), 5),
                 'yaw_spin_ema': round(float(telemetry.yaw_spin_ema), 5),
+                'hold_attack': round(float(telemetry.hold_attack), 5),
+                'hold_use': round(float(telemetry.hold_use), 5),
                 'motor': [
                     round(float(cmd.d_yaw), 4),
                     round(float(cmd.d_pitch), 4),

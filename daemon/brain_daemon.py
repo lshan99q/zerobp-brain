@@ -72,6 +72,12 @@ class LivingBrainDaemon:
         self.metrics_path = Path(args.metrics_file).expanduser() if args.metrics_file else (self.checkpoint_dir / 'metrics.jsonl')
         self.metrics_interval = max(1, int(args.metrics_interval))
         self._metrics_fp = None
+        self._att_streak_cur: int = 0
+        self._att_streaks_window: list[int] = []
+        self._att_ticks_window: int = 0
+        self._fwd_ticks_window: int = 0
+        self._jump_ticks_window: int = 0
+        self._ticks_window: int = 0
         self.world_status_path = Path(args.world_status_file).expanduser()
 
         # Enforce V100 sm_70 dtype discipline
@@ -193,6 +199,24 @@ class LivingBrainDaemon:
         )
 
     def _maybe_log_metrics(self, point: dict) -> None:
+        # Track exact per-tick attack hold streaks and locomotion duty cycle between log intervals
+        motor = point['motor']
+        if not point['is_dreaming']:
+            self._ticks_window += 1
+            if motor[2] > 0.20:
+                self._fwd_ticks_window += 1
+            if motor[4] > 0.50:
+                self._jump_ticks_window += 1
+            if motor[6] > 0.55:
+                self._att_ticks_window += 1
+                self._att_streak_cur += 1
+            elif self._att_streak_cur > 0:
+                self._att_streaks_window.append(self._att_streak_cur)
+                self._att_streak_cur = 0
+        elif self._att_streak_cur > 0:
+            self._att_streaks_window.append(self._att_streak_cur)
+            self._att_streak_cur = 0
+
         tick = int(point['tick'])
         if tick <= 0 or (tick % self.metrics_interval) != 0:
             return
@@ -200,6 +224,7 @@ class LivingBrainDaemon:
             if self._metrics_fp is None:
                 self.metrics_path.parent.mkdir(parents=True, exist_ok=True)
                 self._metrics_fp = open(self.metrics_path, 'a', encoding='utf-8')
+            denom = max(1, self._ticks_window)
             rec = {
                 'ts': point['ts'],
                 'tick': tick,
@@ -213,10 +238,22 @@ class LivingBrainDaemon:
                 'vis_richness': point['vis_richness'],
                 'pitch_norm': point['pitch_norm'],
                 'yaw_spin_ema': point['yaw_spin_ema'],
+                'hold_attack': point.get('hold_attack', 0.0),
+                'hold_use': point.get('hold_use', 0.0),
                 'dw_fast_l': point['fast_weight_delta_l'],
                 'dw_slow': point['slow_weight_delta'],
-                'motor_state': point['motor'],
+                'motor_state': motor,
+                'window_fwd_ratio': round(self._fwd_ticks_window / denom, 4),
+                'window_jump_ratio': round(self._jump_ticks_window / denom, 4),
+                'window_attack_ratio': round(self._att_ticks_window / denom, 4),
+                'attack_streaks': list(self._att_streaks_window),
+                'attack_streak_active': self._att_streak_cur,
             }
+            self._att_streaks_window.clear()
+            self._att_ticks_window = 0
+            self._fwd_ticks_window = 0
+            self._jump_ticks_window = 0
+            self._ticks_window = 0
             self._metrics_fp.write(json.dumps(rec, separators=(',', ':')) + '\n')
             self._metrics_fp.flush()
         except OSError as exc:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 import torch
 
 from brain.active_motor import ActiveInferenceMotor
@@ -23,6 +23,8 @@ class LivingBrain:
       3. Biological efference copy (`prev_motor` -> cortex prediction loop).
       4. Zero hot-path `.item()` syncs + optional CUDA Graph replay on Volta/CUDA GPUs
          eliminating Python per-kernel dispatch overhead (single batched GPU->CPU read per tick).
+      5. Local zero-BP mirror-neuron imitation (`imitate_step`) with BDH sparse associative motor memory
+         and slow-cortex basal ganglia sustained hold gates.
     """
 
     def __init__(self, cfg: BrainConfig) -> None:
@@ -42,7 +44,7 @@ class LivingBrain:
         # Biological efference copy buffer: motor vector emitted on previous tick
         self._prev_motor = torch.zeros(cfg.motor_dim, device=self.device, dtype=self.dtype)
 
-        # CUDA Graph state (awake core step + norm enforcement, lazily captured after warmup)
+        # CUDA Graph state (awake core step + norm enforcement + imitation core)
         self._use_cuda_graph: bool = self.device.type == "cuda" and torch.cuda.is_available()
         self._cg_ready: bool = False
         self._cg_warmup_count: int = 0
@@ -56,6 +58,40 @@ class LivingBrain:
         self._cg_in_rich: Optional[torch.Tensor] = None
         self._cg_out_packed: Optional[torch.Tensor] = None
         self._cg_out_pred: Optional[torch.Tensor] = None
+
+        # Separate CUDA Graph state for zero-BP mirror imitation
+        self._cg_imi_ready: bool = False
+        self._cg_imi_warmup_count: int = 0
+        self._cg_imi_key: Optional[Tuple[bool, bool]] = None
+        self._cg_imi_graph: Optional[torch.cuda.CUDAGraph] = None
+        self._cg_imi_norm_graph: Optional[torch.cuda.CUDAGraph] = None
+        self._cg_imi_in_x: Optional[torch.Tensor] = None
+        self._cg_imi_in_intero: Optional[torch.Tensor] = None
+        self._cg_imi_in_pitch: Optional[torch.Tensor] = None
+        self._cg_imi_in_rich: Optional[torch.Tensor] = None
+        self._cg_imi_in_act: Optional[torch.Tensor] = None
+        self._cg_imi_in_ha: Optional[torch.Tensor] = None
+        self._cg_imi_in_hu: Optional[torch.Tensor] = None
+        self._cg_imi_out_packed: Optional[torch.Tensor] = None
+        self._cg_imi_out_pred: Optional[torch.Tensor] = None
+
+    def _invalidate_cuda_graphs(self) -> None:
+        self._cg_ready = False
+        self._cg_graph = None
+        self._cg_norm_graph = None
+        self._cg_imi_ready = False
+        self._cg_imi_graph = None
+        self._cg_imi_norm_graph = None
+
+    @torch.no_grad()
+    def reset_temporal_context(self) -> None:
+        """Reset transient inter-frame context (between clips / GUI pauses) without touching learned weights."""
+        if self.retina is not None:
+            self.retina.reset_temporal_state()
+        self._prev_motor.zero_()
+        self.motor.motor_state.zero_()
+        self.motor.hold_state.zero_()
+        self.motor.yaw_spin_ema_t.zero_()
 
     @torch.no_grad()
     def _assemble_sensory(
@@ -121,6 +157,8 @@ class LivingBrain:
             pitch_norm=pitch_norm,
             vis_richness=vis_richness,
             has_vision=has_vision,
+            keys_L=self.hierarchy.cortex_L.last_keys,
+            keys_H=self.hierarchy.cortex_H.last_keys,
         )
         self._prev_motor.copy_(motor_vec)
         packed = torch.cat([
@@ -139,8 +177,65 @@ class LivingBrain:
                 vis_richness,
                 pitch_norm,
                 yaw_spin_ema,
+                self.motor.hold_state[0],
+                self.motor.hold_state[1],
             ]),
             motor_vec.to(self.dtype),
+        ])
+        return packed, metrics.predicted_sensory
+
+    @torch.no_grad()
+    def _core_imitate_tensors(
+        self,
+        x_sens: torch.Tensor,
+        intero: torch.Tensor,
+        pitch_norm: torch.Tensor,
+        vis_richness: torch.Tensor,
+        target_action_8: torch.Tensor,
+        hold_attack_t: torch.Tensor,
+        hold_use_t: torch.Tensor,
+        update_motor: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Zero-sync pure-GPU mirror-neuron imitation core suitable for CUDA Graph capture."""
+        metrics = self.hierarchy.step_tensors(
+            x_sens=x_sens,
+            intero=intero,
+            sensory_present=True,
+            prev_motor=self._prev_motor,
+            run_norm_guard=False,
+        )
+        pred_10 = self.motor.imitate_tensors(
+            z_L=self.hierarchy.z_L,
+            z_H=self.hierarchy.z_H,
+            keys_L=self.hierarchy.cortex_L.last_keys,
+            keys_H=self.hierarchy.cortex_H.last_keys,
+            target_action_8=target_action_8,
+            hold_attack=hold_attack_t,
+            hold_use=hold_use_t,
+            modulator=metrics.modulator,
+            plasticity_enabled=(self.cfg.plasticity_enabled and update_motor),
+        )
+        self._prev_motor.copy_(target_action_8)
+        packed = torch.cat([
+            torch.stack([
+                metrics.fe_ext,
+                metrics.fe_intero,
+                metrics.fe_hier,
+                metrics.modulator,
+                metrics.cortical_entropy,
+                metrics.fast_delta_l,
+                metrics.fast_delta_h,
+                metrics.slow_delta,
+                self.hierarchy.max_weight_norm_t(),
+                self.hierarchy.cortex_L.homeostasis.dead_neuron_count_t().to(self.dtype),
+                self.hierarchy.cortex_H.homeostasis.dead_neuron_count_t().to(self.dtype),
+                vis_richness,
+                pitch_norm,
+                self.motor.yaw_spin_ema_t,
+                pred_10[self.cfg.motor_dim],
+                pred_10[self.cfg.motor_dim + 1],
+            ]),
+            pred_10[: self.cfg.motor_dim].to(self.dtype),
         ])
         return packed, metrics.predicted_sensory
 
@@ -160,7 +255,6 @@ class LivingBrain:
         self._cg_plasticity_flag = self.cfg.plasticity_enabled
         self._cg_has_vision_flag = has_vision
 
-        # Warmup on side stream before capture (PyTorch CUDAGraph best practice)
         s = torch.cuda.Stream(device=self.device)
         s.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(s):
@@ -171,12 +265,10 @@ class LivingBrain:
         torch.cuda.current_stream(self.device).wait_stream(s)
         torch.cuda.synchronize(self.device)
 
-        # Undo the synthetic warmup tick count increment
         self.hierarchy.tick -= 1
         self._cg_out_packed = torch.empty_like(p0)
         self._cg_out_pred = torch.empty_like(pred0)
 
-        # Capture awake core graph (register deterministic CUDA RNG generators)
         g = torch.cuda.CUDAGraph()
         g.register_generator_state(self.hierarchy._noise_gen)
         g.register_generator_state(self.motor._noise_gen)
@@ -186,9 +278,8 @@ class LivingBrain:
             )
             self._cg_out_packed.copy_(p_cap)
             self._cg_out_pred.copy_(pred_cap)
-        self.hierarchy.tick -= 1  # capture ran Python body once
+        self.hierarchy.tick -= 1
 
-        # Capture periodic weight-norm guard graph sharing the same memory pool
         g_norm = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g_norm, pool=g.pool()):
             self.hierarchy._enforce_weight_norms_t()
@@ -196,6 +287,121 @@ class LivingBrain:
         self._cg_graph = g
         self._cg_norm_graph = g_norm
         self._cg_ready = True
+
+    @torch.no_grad()
+    def _capture_imitate_graphs(
+        self,
+        x_sens: torch.Tensor,
+        intero: torch.Tensor,
+        pitch_norm: torch.Tensor,
+        vis_richness: torch.Tensor,
+        target_action_8: torch.Tensor,
+        hold_attack_t: torch.Tensor,
+        hold_use_t: torch.Tensor,
+        update_motor: bool,
+    ) -> None:
+        self._cg_imi_in_x = x_sens.detach().clone()
+        self._cg_imi_in_intero = intero.detach().clone()
+        self._cg_imi_in_pitch = pitch_norm.detach().clone()
+        self._cg_imi_in_rich = vis_richness.detach().clone()
+        self._cg_imi_in_act = target_action_8.detach().clone()
+        self._cg_imi_in_ha = hold_attack_t.detach().clone()
+        self._cg_imi_in_hu = hold_use_t.detach().clone()
+        self._cg_imi_key = (bool(self.cfg.plasticity_enabled), bool(update_motor))
+
+        s = torch.cuda.Stream(device=self.device)
+        s.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(s):
+            p0, pred0 = self._core_imitate_tensors(
+                self._cg_imi_in_x,
+                self._cg_imi_in_intero,
+                self._cg_imi_in_pitch,
+                self._cg_imi_in_rich,
+                self._cg_imi_in_act,
+                self._cg_imi_in_ha,
+                self._cg_imi_in_hu,
+                update_motor,
+            )
+            self.hierarchy._enforce_weight_norms_t()
+        torch.cuda.current_stream(self.device).wait_stream(s)
+        torch.cuda.synchronize(self.device)
+
+        self.hierarchy.tick -= 1
+        self._cg_imi_out_packed = torch.empty_like(p0)
+        self._cg_imi_out_pred = torch.empty_like(pred0)
+
+        g = torch.cuda.CUDAGraph()
+        g.register_generator_state(self.hierarchy._noise_gen)
+        with torch.cuda.graph(g):
+            p_cap, pred_cap = self._core_imitate_tensors(
+                self._cg_imi_in_x,
+                self._cg_imi_in_intero,
+                self._cg_imi_in_pitch,
+                self._cg_imi_in_rich,
+                self._cg_imi_in_act,
+                self._cg_imi_in_ha,
+                self._cg_imi_in_hu,
+                update_motor,
+            )
+            self._cg_imi_out_packed.copy_(p_cap)
+            self._cg_imi_out_pred.copy_(pred_cap)
+        self.hierarchy.tick -= 1
+
+        g_norm = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_norm, pool=g.pool()):
+            self.hierarchy._enforce_weight_norms_t()
+
+        self._cg_imi_graph = g
+        self._cg_imi_norm_graph = g_norm
+        self._cg_imi_ready = True
+
+    def _unpack_outputs(
+        self,
+        packed: torch.Tensor,
+        pred_sens: torch.Tensor,
+        sensory_present: bool,
+        is_dreaming: bool,
+        dt_ms: float,
+        return_snapshots: bool,
+    ) -> Tuple[MotorCommand, BrainTelemetry]:
+        vals = packed.detach().to("cpu", dtype=torch.float32).tolist()
+        cmd = MotorCommand(
+            d_yaw=float(vals[16]),
+            d_pitch=float(vals[17]),
+            move_fb=float(vals[18]),
+            move_lr=float(vals[19]),
+            jump=float(vals[20]),
+            sneak=float(vals[21]),
+            attack=float(vals[22]),
+            use=float(vals[23]),
+        )
+        telemetry = BrainTelemetry(
+            tick=self.hierarchy.tick,
+            sensory_present=sensory_present,
+            free_energy_ext=float(vals[0]),
+            free_energy_intero=float(vals[1]),
+            free_energy_hier=float(vals[2]),
+            modulator_surprise=float(vals[3]),
+            cortical_entropy=float(vals[4]),
+            sparsity_l=self.hierarchy.cortex_L.homeostasis.active_sparsity,
+            sparsity_h=self.hierarchy.cortex_H.homeostasis.active_sparsity,
+            fast_weight_delta_l=float(vals[5]),
+            fast_weight_delta_h=float(vals[6]),
+            slow_weight_delta=float(vals[7]),
+            max_weight_norm=float(vals[8]),
+            dead_neurons_l=int(round(vals[9])),
+            dead_neurons_h=int(round(vals[10])),
+            step_ms=dt_ms,
+            is_dreaming=is_dreaming,
+            vis_richness=float(vals[11]),
+            pitch_norm=float(vals[12]),
+            yaw_spin_ema=float(vals[13]),
+            hold_attack=float(vals[14]),
+            hold_use=float(vals[15]),
+            predicted_sensory=pred_sens.detach().clone() if return_snapshots else None,
+            z_h_snapshot=self.hierarchy.z_H.detach().clone() if return_snapshots else None,
+        )
+        return cmd, telemetry
 
     @torch.no_grad()
     def step(
@@ -210,7 +416,6 @@ class LivingBrain:
 
         if not is_dreaming and self._use_cuda_graph:
             assert x_sens is not None
-            # Invalidate graph if plasticity flag toggled dynamically
             if self._cg_ready and (
                 self._cg_plasticity_flag != self.cfg.plasticity_enabled
                 or self._cg_has_vision_flag != has_vision
@@ -271,6 +476,8 @@ class LivingBrain:
                 pitch_norm=pitch_norm,
                 vis_richness=vis_richness,
                 has_vision=False,
+                keys_L=self.hierarchy.cortex_L.last_keys,
+                keys_H=self.hierarchy.cortex_H.last_keys,
             )
             self._prev_motor.zero_()
             packed = torch.cat([
@@ -289,51 +496,105 @@ class LivingBrain:
                     vis_richness,
                     pitch_norm,
                     yaw_spin_ema,
+                    self.motor.hold_state[0],
+                    self.motor.hold_state[1],
                 ]),
                 motor_vec.to(self.dtype),
             ])
             pred_sens = metrics.predicted_sensory
 
-        # Single batched GPU -> CPU read per tick
-        vals = packed.detach().to("cpu", dtype=torch.float32).tolist()
         dt_ms = (time.perf_counter() - t0) * 1000.0
-
-        cmd = MotorCommand(
-            d_yaw=float(vals[14]),
-            d_pitch=float(vals[15]),
-            move_fb=float(vals[16]),
-            move_lr=float(vals[17]),
-            jump=float(vals[18]),
-            sneak=float(vals[19]),
-            attack=float(vals[20]),
-            use=float(vals[21]),
+        return self._unpack_outputs(
+            packed, pred_sens, packet.sensory_present, is_dreaming, dt_ms, return_snapshots
         )
 
-        telemetry = BrainTelemetry(
-            tick=self.hierarchy.tick,
-            sensory_present=packet.sensory_present,
-            free_energy_ext=float(vals[0]),
-            free_energy_intero=float(vals[1]),
-            free_energy_hier=float(vals[2]),
-            modulator_surprise=float(vals[3]),
-            cortical_entropy=float(vals[4]),
-            sparsity_l=self.hierarchy.cortex_L.homeostasis.active_sparsity,
-            sparsity_h=self.hierarchy.cortex_H.homeostasis.active_sparsity,
-            fast_weight_delta_l=float(vals[5]),
-            fast_weight_delta_h=float(vals[6]),
-            slow_weight_delta=float(vals[7]),
-            max_weight_norm=float(vals[8]),
-            dead_neurons_l=int(round(vals[9])),
-            dead_neurons_h=int(round(vals[10])),
-            step_ms=dt_ms,
-            is_dreaming=is_dreaming,
-            vis_richness=float(vals[11]),
-            pitch_norm=float(vals[12]),
-            yaw_spin_ema=float(vals[13]),
-            predicted_sensory=pred_sens.detach().clone() if return_snapshots else None,
-            z_h_snapshot=self.hierarchy.z_H.detach().clone() if return_snapshots else None,
+    @torch.no_grad()
+    def imitate_step(
+        self,
+        packet: SensoryPacket,
+        human_action: torch.Tensor | Sequence[float] | MotorCommand,
+        is_sustained_attack: bool | float = False,
+        is_sustained_use: bool | float = False,
+        *,
+        update_motor: bool = True,
+        return_snapshots: bool = False,
+    ) -> Tuple[MotorCommand, BrainTelemetry]:
+        """Zero-BP local mirror-neuron imitation step (full retina + PC hierarchy + sparse motor Delta-Rule).
+
+        Returns (predicted_motor_before_update, telemetry_with_predicted_hold_gates).
+        """
+        t0 = time.perf_counter()
+        x_sens, intero, pitch_norm, vis_richness, _ = self._assemble_sensory(packet)
+        if x_sens is None:
+            raise ValueError("imitate_step requires sensory_present=True and valid sensory payload")
+
+        if isinstance(human_action, MotorCommand):
+            target_action_8 = human_action.to_tensor(device=self.device, dtype=self.dtype)
+        elif isinstance(human_action, torch.Tensor):
+            target_action_8 = human_action.to(device=self.device, dtype=self.dtype).reshape(
+                self.cfg.motor_dim
+            )
+        else:
+            target_action_8 = torch.tensor(
+                list(human_action), device=self.device, dtype=self.dtype
+            ).reshape(self.cfg.motor_dim)
+
+        ha_t = torch.tensor(float(is_sustained_attack), device=self.device, dtype=self.dtype)
+        hu_t = torch.tensor(float(is_sustained_use), device=self.device, dtype=self.dtype)
+
+        imi_key = (bool(self.cfg.plasticity_enabled), bool(update_motor))
+        if self._use_cuda_graph:
+            if self._cg_imi_ready and self._cg_imi_key != imi_key:
+                self._cg_imi_ready = False
+                self._cg_imi_graph = None
+                self._cg_imi_norm_graph = None
+                self._cg_imi_warmup_count = 0
+
+            if not self._cg_imi_ready and self._cg_imi_warmup_count >= 2:
+                try:
+                    self._capture_imitate_graphs(
+                        x_sens, intero, pitch_norm, vis_richness, target_action_8, ha_t, hu_t, update_motor
+                    )
+                except Exception:
+                    self._use_cuda_graph = False
+
+            if self._cg_imi_ready and self._cg_imi_graph is not None:
+                assert self._cg_imi_in_x is not None and self._cg_imi_in_intero is not None
+                assert self._cg_imi_in_pitch is not None and self._cg_imi_in_rich is not None
+                assert self._cg_imi_in_act is not None and self._cg_imi_in_ha is not None
+                assert self._cg_imi_in_hu is not None
+                assert self._cg_imi_out_packed is not None and self._cg_imi_out_pred is not None
+                self._cg_imi_in_x.copy_(x_sens)
+                self._cg_imi_in_intero.copy_(intero)
+                self._cg_imi_in_pitch.copy_(pitch_norm)
+                self._cg_imi_in_rich.copy_(vis_richness)
+                self._cg_imi_in_act.copy_(target_action_8)
+                self._cg_imi_in_ha.copy_(ha_t)
+                self._cg_imi_in_hu.copy_(hu_t)
+                self.hierarchy.tick += 1
+                self._cg_imi_graph.replay()
+                if self.hierarchy.tick % 8 == 0 and self._cg_imi_norm_graph is not None:
+                    self._cg_imi_norm_graph.replay()
+                packed = self._cg_imi_out_packed
+                pred_sens = self._cg_imi_out_pred
+            else:
+                self._cg_imi_warmup_count += 1
+                packed, pred_sens = self._core_imitate_tensors(
+                    x_sens, intero, pitch_norm, vis_richness, target_action_8, ha_t, hu_t, update_motor
+                )
+                if self.hierarchy.tick % 8 == 0:
+                    self.hierarchy._enforce_weight_norms_t()
+        else:
+            packed, pred_sens = self._core_imitate_tensors(
+                x_sens, intero, pitch_norm, vis_richness, target_action_8, ha_t, hu_t, update_motor
+            )
+            if self.hierarchy.tick % 8 == 0:
+                self.hierarchy._enforce_weight_norms_t()
+
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        return self._unpack_outputs(
+            packed, pred_sens, True, False, dt_ms, return_snapshots
         )
-        return cmd, telemetry
 
     @torch.no_grad()
     def decode_dream_preview(self, telemetry: BrainTelemetry) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
@@ -365,3 +626,4 @@ class LivingBrain:
             self._prev_motor.copy_(payload["prev_motor"])
         else:
             self._prev_motor.zero_()
+        self._invalidate_cuda_graphs()

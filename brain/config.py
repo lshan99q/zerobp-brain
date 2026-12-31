@@ -81,6 +81,19 @@ class BrainConfig:
     vestibular_dizzy_weight: float = 0.50
     camera_cost_multiplier: float = 2.5
     camera_weight_decay: float = 0.9995
+    # --- WP-3A BDH Sparse Associative Motor Memory & Basal Ganglia Sustained Hold ---
+    hold_dim: int = 2
+    eta_motor_sparse: float = 0.22
+    alpha_motor_sparse: float = 1e-5
+    motor_sparse_max_val: float = 8.0
+    motor_sparse_scale: float = 1.0
+    eta_motor_imitate_slow: float = 0.025
+    hold_gate_threshold: float = 0.55
+    hold_damping_active: float = 0.08
+    hold_camera_noise_damp: float = 0.50
+    hold_drive_boost: float = 0.45
+    motor_sparse_dream_decay: float = 0.9999
+    eta_motor_consolidate: float = 0.0008
 
     # --- Runtime & V100 Safety ---
     device: str = "cpu"
@@ -100,6 +113,8 @@ class BrainConfig:
             raise ValueError("target_sparsity must lie in (0, 1)")
         if not (0.0 <= self.eta_fast <= 0.98):
             raise ValueError("eta_fast must lie in [0, 0.98] for Lyapunov stability")
+        if not (0.0 <= self.eta_motor_sparse <= 0.85):
+            raise ValueError("eta_motor_sparse must lie in [0, 0.85] for Lyapunov stability")
 
     @property
     def sensory_dim(self) -> int:
