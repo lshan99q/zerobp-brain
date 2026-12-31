@@ -1,0 +1,141 @@
+"""Configuration dataclasses and hardware-safe presets for Project LivingBrain."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Literal, Optional, Tuple
+import torch
+
+
+RetinaMode = Literal["v1_prewired", "raw"]
+
+
+@dataclass
+class BrainConfig:
+    """Hyperparameters for the zero-backprop, O(1)-memory LivingBrain core.
+
+    Defaults target cloud 2x Tesla V100-SXM2-16GB (Volta sm_70, FP16/FP32 only)
+    connected to persistent Minecraft 1.21.1 at 1280x720 (720p) @ 20Hz.
+    """
+
+    # --- Retina & Sensory Interface (Hot-Upgradable Resolution) ---
+    retina_mode: RetinaMode = "v1_prewired"
+    default_render_size: Tuple[int, int] = (1280, 720)   # 720p default
+    default_fovea_size: int = 192                        # lossless center crop from 720p
+    default_periph_size: Tuple[int, int] = (128, 72)     # 16:9 wide periphery
+    d_vis: int = 768                                     # fixed optic-nerve fibers
+    d_audio: int = 32
+    d_proprio: int = 8
+    d_intero: int = 4
+    intero_setpoint: Tuple[float, float, float, float] = (1.0, 1.0, 1.0, 0.7)
+    direct_sensory_dim: Optional[int] = None             # set for WP-1 synthetic stream
+
+    # --- Dual-Timescale BDH x HRM Cortex ---
+    d_L: int = 256
+    d_H: int = 256
+    n_cortex_L: int = 2048
+    n_cortex_H: int = 1024
+    n_heads: int = 8
+    fast_substeps: int = 5
+    tau_L: float = 2.0
+    tau_H: float = 10.0
+    dt: float = 0.5
+
+    # --- Biological Homeostasis (Day-1 Safety Valves) ---
+    target_sparsity: float = 0.05
+    homeo_lr: float = 0.08
+    homeo_ema: float = 0.02
+    fatigue_rate: float = 0.14
+    fatigue_decay: float = 0.85
+    max_weight_norm: float = 2.5
+    error_deadzone: float = 1e-4
+
+    # --- Zero-BP Plasticity & MCPC Dreaming ---
+    plasticity_enabled: bool = True
+    eta_fast: float = 0.55
+    alpha_fast: float = 0.002
+    eta_slow: float = 0.004
+    eta_consolidate: float = 0.001
+    trace_decay: float = 0.75
+    awake_noise_std: float = 0.015
+    dream_noise_std: float = 0.09
+
+    # --- Third-Factor Modulator & Active Inference Motor ---
+    gamma_ext: float = 2.0
+    gamma_intero: float = 4.0
+    gamma_entropy: float = 0.5
+    motor_dim: int = 8
+    eta_motor: float = 0.015
+    motor_damping: float = 0.35
+    motor_explore_std: float = 0.18
+    beta_curiosity: float = 0.25
+    lambda_action_cost: float = 0.01
+
+    # --- Runtime & V100 Safety ---
+    device: str = "cpu"
+    dtype: str = "float32"
+    seed: int = 42
+
+    def __post_init__(self) -> None:
+        if self.dtype == "bfloat16":
+            raise ValueError(
+                "bfloat16 is forbidden by hardware contract (Tesla V100 sm_70 lacks native BF16)."
+            )
+        if self.dtype not in ("float32", "float16"):
+            raise ValueError(f"Unsupported dtype: {self.dtype!r}")
+        if self.n_cortex_L % self.n_heads != 0 or self.n_cortex_H % self.n_heads != 0:
+            raise ValueError("n_cortex_L and n_cortex_H must be divisible by n_heads")
+        if not (0.0 < self.target_sparsity < 1.0):
+            raise ValueError("target_sparsity must lie in (0, 1)")
+        if not (0.0 <= self.eta_fast <= 0.98):
+            raise ValueError("eta_fast must lie in [0, 0.98] for Lyapunov stability")
+
+    @property
+    def sensory_dim(self) -> int:
+        if self.direct_sensory_dim is not None:
+            return int(self.direct_sensory_dim)
+        return self.d_vis + self.d_audio + self.d_proprio + self.d_intero
+
+    @property
+    def torch_dtype(self) -> torch.dtype:
+        return torch.float16 if self.dtype == "float16" else torch.float32
+
+    @property
+    def torch_device(self) -> torch.device:
+        return torch.device(self.device)
+
+    @classmethod
+    def wp1_smoke(cls, direct_sensory_dim: int = 64, device: str = "cpu", seed: int = 42) -> "BrainConfig":
+        """Compact preset for rapid WP-1 zero-BP & dreaming verification on CPU/GPU."""
+        return cls(
+            direct_sensory_dim=direct_sensory_dim,
+            d_L=128,
+            d_H=128,
+            n_cortex_L=1024,
+            n_cortex_H=512,
+            n_heads=8,
+            fast_substeps=4,
+            device=device,
+            dtype="float32",
+            seed=seed,
+        )
+
+    @classmethod
+    def v100_minecraft_720p(cls, device: str = "cuda:0", dtype: str = "float32", seed: int = 42) -> "BrainConfig":
+        """Full 24x7 Minecraft 1.21.1 720p cloud V100 preset (~18M synapses, <2GB VRAM)."""
+        return cls(
+            retina_mode="v1_prewired",
+            default_render_size=(1280, 720),
+            default_fovea_size=192,
+            default_periph_size=(128, 72),
+            d_vis=768,
+            d_L=512,
+            d_H=512,
+            n_cortex_L=8192,
+            n_cortex_H=4096,
+            n_heads=8,
+            fast_substeps=5,
+            device=device,
+            dtype=dtype,
+            seed=seed,
+        )
