@@ -98,9 +98,16 @@ class BrainConfig:
     water_vy_target: float = 0.06
     water_submerge_weight: float = 1.0
     water_reflex_gain: float = 1.8
-    water_reflex_air_thresh: float = 0.90
-    water_reflex_vy_thresh: float = 0.02
+    water_reflex_air_thresh: float = 0.95
+    water_reflex_vy_thresh: float = 0.06
     b_hold_online_decay: float = 0.9998
+    # --- WP-3B Unshackled Jump Bias, Dual-Timescale Eligibility & Blocked Exploration ---
+    jump_rest_offset: float = -0.4
+    jump_bias_min: float = -0.4
+    trace_decay_slow: float = 0.94
+    slow_trace_weight: float = 0.45
+    blocked_explore_gain: float = 0.85
+    blocked_discomfort_weight: float = 0.15
     # --- WP-3B Zero-BP 32-Word Infant Vocal Cortex ---
     vocal_vocab_size: int = 32
     vocal_refractory_ticks: int = 60

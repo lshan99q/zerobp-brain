@@ -272,7 +272,9 @@ class DigitalNannyTutor:
         self._last_water_warn_ts = 0.0
         self._last_ambient_ts = 0.0
         self._last_world_setup_ts = 0.0
+        self._last_stuck_check_ts = 0.0
         self._last_health = 20.0
+        self._last_tutor_health = 20.0
         self._orbit_angle = 0.0
         self._init_log_tail()
 
@@ -422,26 +424,131 @@ class DigitalNannyTutor:
             pass
         LOGGER.info('Tutor placed torch at (%d, %d, %d)', bx, by, bz)
 
+    def _compute_look_angles(self, nx: float, ny: float, nz: float, obs: ObservedWorldState) -> Tuple[float, float]:
+        look_dx = obs.x - nx
+        look_dy = (obs.y + 1.5) - (ny + 1.62)
+        look_dz = obs.z - nz
+        horiz = max(1e-4, math.hypot(look_dx, look_dz))
+        yaw = math.degrees(math.atan2(-look_dx, look_dz))
+        pitch = max(-45.0, min(45.0, -math.degrees(math.atan2(look_dy, horiz))))
+        return yaw, pitch
+
+    def _is_safe_stand_pos(self, ix: int, iy: int, iz: int) -> bool:
+        """True iff (ix, iy-1, iz) is solid non-liquid ground and (ix, iy..iy+1, iz) are air."""
+        cmd = (
+            f"execute positioned {ix} {iy} {iz} "
+            "unless block ~ ~-1 ~ minecraft:air "
+            "unless block ~ ~-1 ~ minecraft:cave_air "
+            "unless block ~ ~-1 ~ minecraft:water "
+            "unless block ~ ~-1 ~ minecraft:lava "
+            "unless block ~ ~-1 ~ minecraft:short_grass "
+            "unless block ~ ~-1 ~ minecraft:tall_grass "
+            "if block ~ ~ ~ minecraft:air "
+            "if block ~ ~1 ~ minecraft:air"
+        )
+        resp = self.rcon.command(cmd)
+        return "Test passed" in resp
+
+    def _find_safe_ground_y(self, x: float, z: float, ref_y: float) -> Optional[int]:
+        """Scan ref_y-2 .. ref_y+8 upward to find the first safe ground-level air column."""
+        ix = math.floor(x)
+        iz = math.floor(z)
+        base_y = math.floor(ref_y)
+        for y in range(base_y - 2, base_y + 9):
+            if self._is_safe_stand_pos(ix, y, iz):
+                return y
+        return None
+
+    def _teleport_tutor(self, nx: float, ny: float, nz: float, obs: ObservedWorldState) -> None:
+        yaw, pitch = self._compute_look_angles(nx, ny, nz, obs)
+        self.rcon.command(
+            f"tp {self.args.tutor_username} {nx:.2f} {ny:.2f} {nz:.2f} {yaw:.1f} {pitch:.1f}"
+        )
+        self.client.x, self.client.y, self.client.z = nx, ny, nz
+        self.client.yaw, self.client.pitch = yaw, pitch
+        self.client._has_pos = True
+
+    def _escape_to_safe_surface(self, obs: ObservedWorldState, preferred: Optional[Tuple[float, float]] = None) -> bool:
+        """Find safe surface at preferred (x,z), or within 3 blocks of LivingBrain, or fallback /spreadplayers."""
+        candidates: List[Tuple[float, float]] = []
+        if preferred is not None:
+            candidates.append(preferred)
+        # Probe clean offsets around 5..8 blocks first, then close 2..3 block safety spots near LivingBrain
+        for radius in (6.5, 3.0, 2.0):
+            for deg in (0, 90, 180, 270, 45, 135, 225, 315):
+                rad = math.radians(deg)
+                candidates.append((obs.x + math.cos(rad) * radius, obs.z + math.sin(rad) * radius))
+        for cx, cz in candidates:
+            sy = self._find_safe_ground_y(cx, cz, obs.y)
+            if sy is not None:
+                sx = math.floor(cx) + 0.5
+                sz = math.floor(cz) + 0.5
+                self._teleport_tutor(sx, float(sy), sz, obs)
+                return True
+
+        # Final fallback: vanilla /spreadplayers picks highest non-liquid solid surface
+        self.rcon.command(
+            f"spreadplayers {obs.x:.1f} {obs.z:.1f} 4 10 false {self.args.tutor_username}"
+        )
+        pos_resp = self.rcon.command(f"data get entity {self.args.tutor_username} Pos")
+        m_pos = _POS_RE.search(pos_resp)
+        if m_pos:
+            tx, ty, tz = float(m_pos.group(1)), float(m_pos.group(2)), float(m_pos.group(3))
+            yaw, pitch = self._compute_look_angles(tx, ty, tz, obs)
+            self.client.x, self.client.y, self.client.z = tx, ty, tz
+            self.client._has_pos = True
+            self.client.move_and_look(tx, ty, tz, yaw, pitch, on_ground=True)
+            return True
+        return False
+
+    def _self_check_stuck(self, obs: ObservedWorldState) -> bool:
+        """Verify Tutor is standing in air on solid ground and not suffocating; auto-unstuck if trapped."""
+        pos_resp = self.rcon.command(f"data get entity {self.args.tutor_username} Pos")
+        m_pos = _POS_RE.search(pos_resp)
+        if m_pos:
+            self.client.x = float(m_pos.group(1))
+            self.client.y = float(m_pos.group(2))
+            self.client.z = float(m_pos.group(3))
+            self.client._has_pos = True
+        hp_resp = self.rcon.command(f"data get entity {self.args.tutor_username} Health")
+        m_hp = _NUM_RE.search(hp_resp)
+        suffocating = False
+        if m_hp:
+            cur_hp = float(m_hp.group(1))
+            if cur_hp < self._last_tutor_health - 0.1:
+                suffocating = True
+            self._last_tutor_health = cur_hp
+        ix = math.floor(self.client.x)
+        iy = math.floor(self.client.y)
+        iz = math.floor(self.client.z)
+        if suffocating or not self._is_safe_stand_pos(ix, iy, iz):
+            LOGGER.warning(
+                "Tutor stuck/unsafe at (%.2f, %.2f, %.2f) suffocating=%s -> teleporting to safe surface",
+                self.client.x, self.client.y, self.client.z, suffocating,
+            )
+            self._escape_to_safe_surface(obs)
+            return True
+        return False
+
     def _update_companion_position(self, obs: ObservedWorldState) -> None:
-        """Keep Tutor visibly accompanying LivingBrain within 5..16 blocks and facing it."""
+        """Keep Tutor visibly accompanying LivingBrain within 5..16 blocks on safe ground, facing it."""
+        now = time.monotonic()
+        if (not self.client._has_pos) or (now - self._last_stuck_check_ts >= 2.0):
+            self._last_stuck_check_ts = now
+            if self._self_check_stuck(obs):
+                return
+
         self._orbit_angle = (self._orbit_angle + 0.04) % (2.0 * math.pi)
         desired_r = 7.5
         target_x = obs.x + math.cos(self._orbit_angle) * desired_r
         target_z = obs.z + math.sin(self._orbit_angle) * desired_r
-        target_y = obs.y
 
         dx = obs.x - self.client.x
         dz = obs.z - self.client.z
         dist_to_brain = math.hypot(dx, dz)
 
         if (not self.client._has_pos) or dist_to_brain > 24.0 or abs(obs.y - self.client.y) > 12.0:
-            # Teleport safely onto nearby surface when far away
-            yaw = math.degrees(math.atan2(-(obs.x - target_x), (obs.z - target_z)))
-            self.rcon.command(
-                f"tp {self.args.tutor_username} {target_x:.2f} {target_y:.2f} {target_z:.2f} {yaw:.1f} 0"
-            )
-            self.client.x, self.client.y, self.client.z = target_x, target_y, target_z
-            self.client._has_pos = True
+            self._escape_to_safe_surface(obs, preferred=(target_x, target_z))
             return
 
         # Smoothly walk toward comfortable 5..16 block companion ring
@@ -454,18 +561,26 @@ class DigitalNannyTutor:
             nx = self.client.x + step_x * scale
             nz = self.client.z + step_z * scale
         else:
-            # Gentle slow drift so LivingBrain retina sees natural living companion motion
             nx = self.client.x + 0.08 * (target_x - self.client.x)
             nz = self.client.z + 0.08 * (target_z - self.client.z)
-        ny = self.client.y + 0.25 * (obs.y - self.client.y)
 
-        look_dx = obs.x - nx
-        look_dy = (obs.y + 1.5) - (ny + 1.62)
-        look_dz = obs.z - nz
-        horiz = max(1e-4, math.hypot(look_dx, look_dz))
-        yaw = math.degrees(math.atan2(-look_dx, look_dz))
-        pitch = max(-45.0, min(45.0, -math.degrees(math.atan2(look_dy, horiz))))
-        self.client.move_and_look(nx, ny, nz, yaw, pitch, on_ground=True)
+        safe_y = self._find_safe_ground_y(nx, nz, obs.y)
+        if safe_y is None:
+            # Target column is steep cliff/water/wall: hold current safe spot or relocate cleanly
+            if dist_to_brain > 16.0 or dist_to_brain < 4.0:
+                self._escape_to_safe_surface(obs, preferred=(target_x, target_z))
+            else:
+                yaw, pitch = self._compute_look_angles(self.client.x, self.client.y, self.client.z, obs)
+                self.client.move_and_look(self.client.x, self.client.y, self.client.z, yaw, pitch, on_ground=True)
+            return
+
+        ny = float(safe_y)
+        yaw, pitch = self._compute_look_angles(nx, ny, nz, obs)
+        if abs(ny - self.client.y) > 1.2:
+            # Step up/down steep terrain via clean teleport so Tutor never clips into hillsides
+            self._teleport_tutor(nx, ny, nz, obs)
+        else:
+            self.client.move_and_look(nx, ny, nz, yaw, pitch, on_ground=True)
 
     def _respond_to_brain_utterance(self, utterance: str, obs: ObservedWorldState) -> None:
         """Socially contingent response when LivingBrain speaks in public chat."""

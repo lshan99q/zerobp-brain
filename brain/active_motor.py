@@ -46,6 +46,7 @@ class ActiveInferenceMotor:
             * (0.25 / math.sqrt(self.in_dim))
         ).to(device=self.device, dtype=self.dtype)
         self.e_motor = torch.zeros_like(self.W_motor)
+        self.e_motor_slow = torch.zeros_like(self.W_motor)
         self.motor_state = torch.zeros(self.out_dim, device=self.device, dtype=self.dtype)
 
         # Slow-cortex sustained hold gate baseline [d_H, 2] -> [hold_attack, hold_use]
@@ -68,8 +69,14 @@ class ActiveInferenceMotor:
         self._prev_fe_intero_eff = torch.zeros((), device=self.device, dtype=self.dtype)
         self._prev_fe_ext = torch.zeros((), device=self.device, dtype=self.dtype)
         self.yaw_spin_ema_t = torch.zeros((), device=self.device, dtype=self.dtype)
+        self.blocked_ema_t = torch.zeros((), device=self.device, dtype=self.dtype)
         self._zero_scalar = torch.zeros((), device=self.device, dtype=self.dtype)
         self._one_scalar = torch.ones((), device=self.device, dtype=self.dtype)
+        # Resting sigmoid offsets for [jump, sneak, attack, use]: unshackle jump (-0.4 vs -1.2)
+        prob_offsets = [-1.2] * max(0, self.out_dim - 4)
+        if prob_offsets:
+            prob_offsets[0] = float(cfg.jump_rest_offset)
+        self._prob_offset = torch.tensor(prob_offsets, device=self.device, dtype=self.dtype)
 
         # Preallocated GPU channel masks & blending weights (CUDA-Graph safe)
         self._neck_mask = torch.zeros(self.out_dim, device=self.device, dtype=self.dtype)
@@ -141,7 +148,7 @@ class ActiveInferenceMotor:
     ) -> torch.Tensor:
         """Map raw pre-activation drives to bounded 10-DOF action/hold predictions."""
         signed = torch.tanh(raw_8[:4])
-        probs_4 = torch.sigmoid(raw_8[4:] - 1.2)
+        probs_4 = torch.sigmoid(raw_8[4:] + self._prob_offset)
         hold_2 = torch.sigmoid(raw_hold - 1.2)
         return torch.cat([signed, probs_4, hold_2], dim=0)
 
@@ -215,6 +222,8 @@ class ActiveInferenceMotor:
                 torch.outer(z_H, scaled_delta[self.out_dim :]) * (slow_lr / zh_norm)
             )
             self.b_motor.add_(scaled_delta[: self.out_dim] * slow_lr).clamp_(-2.5, 2.5)
+            if self.out_dim > 4:
+                self.b_motor[4].clamp_(min=cfg.jump_bias_min)
             self.b_hold.add_(scaled_delta[self.out_dim :] * slow_lr).clamp_(-2.5, 2.5)
             normalize_rows_t_(self.W_motor.T, cfg.max_weight_norm)
             normalize_rows_t_(self.W_hold.T, cfg.max_weight_norm)
@@ -245,6 +254,8 @@ class ActiveInferenceMotor:
         in_water: torch.Tensor | float | None = None,
         vy: torch.Tensor | float | None = None,
         air: torch.Tensor | float | None = None,
+        horiz_speed: torch.Tensor | float | None = None,
+        on_ground: torch.Tensor | float | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Zero-sync 3-factor + BDH sparse motor step returning (motor_state, fe_intero_eff, yaw_spin_ema)."""
         cfg = self.cfg
@@ -257,6 +268,9 @@ class ActiveInferenceMotor:
         vy_t = self._as_scalar_t(vy)
         air_t = self._one_scalar if air is None else self._as_scalar_t(air).clamp(0.0, 1.0)
         in_water_gate = (in_water_t > 0.5).to(self.dtype)
+        has_block_sense = (horiz_speed is not None) and (on_ground is not None)
+        hspeed_t = self._as_scalar_t(horiz_speed)
+        ground_t = self._as_scalar_t(on_ground)
 
         # Compute biological effective interoceptive discomfort (pure GPU)
         if not is_dreaming:
@@ -278,12 +292,26 @@ class ActiveInferenceMotor:
                 * (1.0 + 2.0 * (1.0 - air_t))
             )
 
+            # Pure proprioceptive locomotion-block EMA (no muscle bias, only gentle exploration + discomfort)
+            if has_block_sense:
+                want_fwd = (self.motor_state[2] > 0.22).to(self.dtype)
+                is_blocked = (
+                    want_fwd
+                    * (ground_t > 0.5).to(self.dtype)
+                    * (1.0 - in_water_gate)
+                    * (F.relu(0.045 - hspeed_t) / 0.045)
+                )
+                self.blocked_ema_t.mul_(0.85).add_(is_blocked, alpha=0.15)
+            else:
+                self.blocked_ema_t.mul_(0.85)
+
             fe_intero_eff = (
                 fe_int_t
                 + cfg.neck_strain_weight * neck_strain
                 + cfg.vestibular_dizzy_weight * dizzy_cost
                 + boredom_discomfort
                 + cfg.water_submerge_weight * submerge_strain
+                + cfg.blocked_discomfort_weight * self.blocked_ema_t
             )
         else:
             fe_intero_eff = fe_int_t
@@ -309,8 +337,11 @@ class ActiveInferenceMotor:
                 pain_relief + cfg.beta_curiosity * learning_progress - metabolic_cost
             ).clamp(-1.0, 1.0)
             active_sig = (intrinsic_signal.abs() > 1e-5).to(self.dtype)
-            self.W_motor.add_(self.e_motor * (cfg.eta_motor * intrinsic_signal * active_sig))
+            combined_trace = self.e_motor + cfg.slow_trace_weight * self.e_motor_slow
+            self.W_motor.add_(combined_trace * (cfg.eta_motor * intrinsic_signal * active_sig))
             self.W_motor[:, :2].mul_(cfg.camera_weight_decay)
+            if self.out_dim > 4:
+                self.b_motor[4].clamp_(min=cfg.jump_bias_min)
             self.b_hold.mul_(cfg.b_hold_online_decay)
             normalize_rows_t_(self.W_motor.T, cfg.max_weight_norm)
 
@@ -358,7 +389,10 @@ class ActiveInferenceMotor:
         cam_noise_factor = 1.0 - cfg.hold_camera_noise_damp * cam_hold
         noise_scale_vec = 1.0 - (1.0 - cam_noise_factor) * self._camera_mask
 
-        explore_scale = cfg.motor_explore_std * (0.25 + 0.75 * mod_t)
+        # Blocked locomotion gently widens unbiased random exploration so the brain discovers its own escape
+        explore_scale = cfg.motor_explore_std * (
+            0.25 + 0.75 * mod_t + cfg.blocked_explore_gain * self.blocked_ema_t
+        )
         raw_noise = (
             torch.randn(self.out_dim, generator=self._noise_gen, device=self.device, dtype=self.dtype)
             * explore_scale
@@ -373,13 +407,18 @@ class ActiveInferenceMotor:
             (att_hold_on * cfg.hold_drive_boost) * self._attack_mask
             + (use_hold_on * cfg.hold_drive_boost) * self._use_mask
         )
-        # WP-3B: Mammalian brainstem underwater kicking reflex (keeps head above water while cortex learns)
+        # WP-3B: Mammalian brainstem underwater kicking reflex with tonic disinhibition
+        # Temporarily lifts negative cortical resting bias (e.g. VPT b_motor[4]) only while submerged
         need_kick = ((air_t < cfg.water_reflex_air_thresh) | (vy_t <= cfg.water_reflex_vy_thresh)).to(self.dtype)
+        jump_disinhibit = F.relu(-raw_drive[4]) if self.out_dim > 4 else self._zero_scalar
         water_kick_bias = (
-            cfg.water_reflex_gain
-            * in_water_gate
+            in_water_gate
             * need_kick
-            * (0.4 + 1.2 * (1.0 - air_t) + F.relu(-vy_t))
+            * (
+                jump_disinhibit
+                + cfg.water_reflex_gain
+                * (0.85 + 1.4 * (1.0 - air_t) + 2.0 * F.relu(-vy_t + 0.05))
+            )
         )
         raw_act = (
             raw_drive
@@ -393,7 +432,7 @@ class ActiveInferenceMotor:
         # Last 4 DOFs are probabilities [0, 1] (jump, sneak, attack, use)
         target = torch.empty_like(raw_act)
         target[:4] = torch.tanh(raw_act[:4])
-        target[4:] = torch.sigmoid(raw_act[4:] - 1.2)
+        target[4:] = torch.sigmoid(raw_act[4:] + self._prob_offset)
 
         # Physical muscle low-pass filter with basal ganglia sustained-hold inertia (0.35 -> 0.08)
         # Written as baseline + hold-gated delta so inactive hold is bit-identical to WP-2.1
@@ -411,9 +450,11 @@ class ActiveInferenceMotor:
             self.motor_state[0], alpha=cfg.yaw_spin_ema_alpha
         )
 
-        # Update local motor eligibility trace (normalized by cortical norm, zero CPU sync)
+        # Update dual-timescale local motor eligibility traces (fast 0.75 + slow 0.94 ~ 1-3s credit window)
         z_norm = (z_cat * z_cat).sum() + 1.0
-        self.e_motor.mul_(cfg.trace_decay).add_(torch.outer(z_cat, noise) / z_norm)
+        step_trace = torch.outer(z_cat, noise) / z_norm
+        self.e_motor.mul_(cfg.trace_decay).add_(step_trace)
+        self.e_motor_slow.mul_(cfg.trace_decay_slow).add_(step_trace)
 
         return self.motor_state, fe_intero_eff, self.yaw_spin_ema_t
 
@@ -434,6 +475,8 @@ class ActiveInferenceMotor:
         in_water: torch.Tensor | float | None = None,
         vy: torch.Tensor | float | None = None,
         air: torch.Tensor | float | None = None,
+        horiz_speed: torch.Tensor | float | None = None,
+        on_ground: torch.Tensor | float | None = None,
     ) -> MotorCommand:
         """Update motor synapses via 3-factor intrinsic drive and emit damped muscles."""
         motor_vec, _, _ = self.step_tensors(
@@ -451,6 +494,8 @@ class ActiveInferenceMotor:
             in_water=in_water,
             vy=vy,
             air=air,
+            horiz_speed=horiz_speed,
+            on_ground=on_ground,
         )
         return MotorCommand.from_tensor(motor_vec)
 
@@ -458,6 +503,7 @@ class ActiveInferenceMotor:
         return {
             "W_motor": self.W_motor.clone(),
             "e_motor": self.e_motor.clone(),
+            "e_motor_slow": self.e_motor_slow.clone(),
             "motor_state": self.motor_state.clone(),
             "W_hold": self.W_hold.clone(),
             "hold_state": self.hold_state.clone(),
@@ -473,7 +519,12 @@ class ActiveInferenceMotor:
     def load_state_dict(self, state: dict) -> None:
         self.W_motor.copy_(state["W_motor"])
         self.e_motor.copy_(state["e_motor"])
+        if "e_motor_slow" in state and tuple(state["e_motor_slow"].shape) == tuple(self.e_motor_slow.shape):
+            self.e_motor_slow.copy_(state["e_motor_slow"])
+        else:
+            self.e_motor_slow.zero_()
         self.motor_state.copy_(state["motor_state"])
+        self.blocked_ema_t.zero_()
         if "W_hold" in state and tuple(state["W_hold"].shape) == tuple(self.W_hold.shape):
             self.W_hold.copy_(state["W_hold"])
         else:
@@ -484,6 +535,8 @@ class ActiveInferenceMotor:
             self.hold_state.zero_()
         if "b_motor" in state and tuple(state["b_motor"].shape) == tuple(self.b_motor.shape):
             self.b_motor.copy_(state["b_motor"])
+            if self.out_dim > 4:
+                self.b_motor[4].clamp_(min=self.cfg.jump_bias_min)
         else:
             self.b_motor.zero_()
         if "b_hold" in state and tuple(state["b_hold"].shape) == tuple(self.b_hold.shape):

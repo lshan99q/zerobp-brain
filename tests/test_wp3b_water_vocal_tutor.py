@@ -313,3 +313,94 @@ def test_wp3b_time_chamber_ignores_tutor_and_monitor_readonly_405(tmp_path: Path
         conn.close()
     finally:
         srv.stop()
+
+
+def test_wp3b_tutor_terrain_ground_probe_and_unstuck() -> None:
+    from deploy.tutor_npc.tutor_daemon import DigitalNannyTutor, ObservedWorldState, build_arg_parser as tutor_parser
+
+    args = tutor_parser().parse_args(["--server-log", "/tmp/nonexistent_mc_latest.log"])
+    tutor = DigitalNannyTutor(args)
+
+    class FakeTerrainRcon:
+        def __init__(self) -> None:
+            self.cmds: list[str] = []
+            self.safe_set = {(10, 66, -5), (12, 65, -5)}
+            self.tutor_pos = "[10.5d, 63.0d, -4.5d]"  # stuck underground inside hill
+
+        def command(self, cmd: str) -> str:
+            self.cmds.append(cmd)
+            if cmd.startswith("execute positioned "):
+                parts = cmd.split()
+                xyz = (int(parts[2]), int(parts[3]), int(parts[4]))
+                return "Test passed" if xyz in self.safe_set else "Test failed"
+            if cmd.startswith("data get entity Tutor Pos"):
+                return f"Tutor has the following entity data: {self.tutor_pos}"
+            if cmd.startswith("data get entity Tutor Health"):
+                return "Tutor has the following entity data: 20.0f"
+            if cmd.startswith("tp Tutor "):
+                parts = cmd.split()
+                self.tutor_pos = f"[{parts[2]}d, {parts[3]}d, {parts[4]}d]"
+                return "Teleported Tutor"
+            if cmd.startswith("spreadplayers "):
+                self.tutor_pos = "[15.5d, 70.0d, -2.5d]"
+                return "Spread 1 players"
+            return "ok"
+
+        def close(self) -> None:
+            pass
+
+    fake = FakeTerrainRcon()
+    tutor.rcon = fake
+    # 1) Ground probe scans ref_y-2 .. ref_y+8 and finds hillside surface y=66 (not clipping at y=63)
+    assert tutor._find_safe_ground_y(10.3, -4.7, 63.0) == 66
+    assert tutor._find_safe_ground_y(99.0, 99.0, 63.0) is None
+
+    # 2) Stuck self-check detects Tutor buried at (10, 63, -5) and teleports onto safe surface
+    obs = ObservedWorldState(online=True, x=9.5, y=63.0, z=-4.5)
+    unstuck = tutor._self_check_stuck(obs)
+    assert unstuck is True
+    assert any(c.startswith("tp Tutor ") or c.startswith("spreadplayers ") for c in fake.cmds)
+
+    # 3) When no local column is safe, fallback uses vanilla /spreadplayers
+    fake.safe_set.clear()
+    fake.cmds.clear()
+    ok = tutor._escape_to_safe_surface(obs)
+    assert ok is True
+    assert any(c.startswith("spreadplayers ") for c in fake.cmds)
+    assert tutor.client.y == 70.0
+
+
+def test_wp3b_unshackled_jump_dual_trace_and_unbiased_blocked_exploration() -> None:
+    cfg = BrainConfig.wp1_smoke(direct_sensory_dim=32, device="cpu", seed=31)
+    b = LivingBrain(cfg)
+    # 1) Jump resting offset is -0.4 (unshackled from -1.2), and load_state_dict clamps b_motor[4] >= -0.4
+    assert pytest.approx(float(b.motor._prob_offset[0]), abs=1e-6) == -0.4
+    assert pytest.approx(float(b.motor._prob_offset[1]), abs=1e-6) == -1.2
+    st = b.motor.state_dict()
+    st["b_motor"][4] = -2.3
+    b.motor.load_state_dict(st)
+    assert float(b.motor.b_motor[4]) >= -0.4 - 1e-6
+
+    # 2) Dual-timescale eligibility trace: slow trace (0.94) retains 1-3s credit after fast trace (0.75) decays
+    b2 = LivingBrain(cfg)
+    z_L = torch.ones(cfg.d_L) * 0.2
+    z_H = torch.ones(cfg.d_H) * 0.2
+    b2.motor.step_tensors(z_L, z_H, 0.5, 0.5, 0.1, False)
+    # Freeze exploration for 25 steps so only decay acts on the initial trace
+    b2.cfg.motor_explore_std = 0.0
+    for _ in range(25):
+        b2.motor.step_tensors(z_L, z_H, 0.5, 0.5, 0.1, False)
+    fast_norm = float(b2.motor.e_motor.norm())
+    slow_norm = float(b2.motor.e_motor_slow.norm())
+    assert slow_norm > fast_norm * 20.0, f"Slow trace should outlive fast trace over 25 ticks ({slow_norm} vs {fast_norm})"
+
+    # 3) Blocked locomotion gently raises blocked_ema (widening unbiased exploration) without hardcoding jump=1
+    b3 = LivingBrain(cfg)
+    b3.cfg.motor_explore_std = 0.0
+    b3.motor.motor_state[2] = 0.6
+    for _ in range(15):
+        b3.motor.motor_state[2] = 0.6
+        m_blk, _, _ = b3.motor.step_tensors(z_L, z_H, 0.2, 0.1, 0.1, False, in_water=0.0, horiz_speed=0.0, on_ground=1.0)
+    assert float(b3.motor.blocked_ema_t) > 0.7
+    # With zero exploration noise, no hardcoded jump reflex overrides dry land
+    assert float(m_blk[4]) < 0.50

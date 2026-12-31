@@ -61,6 +61,8 @@ class LivingBrain:
         self._cg_in_pitch: Optional[torch.Tensor] = None
         self._cg_in_vy: Optional[torch.Tensor] = None
         self._cg_in_water: Optional[torch.Tensor] = None
+        self._cg_in_hspeed: Optional[torch.Tensor] = None
+        self._cg_in_ground: Optional[torch.Tensor] = None
         self._cg_in_rich: Optional[torch.Tensor] = None
         self._cg_out_packed: Optional[torch.Tensor] = None
         self._cg_out_pred: Optional[torch.Tensor] = None
@@ -98,6 +100,7 @@ class LivingBrain:
         self.motor.motor_state.zero_()
         self.motor.hold_state.zero_()
         self.motor.yaw_spin_ema_t.zero_()
+        self.motor.blocked_ema_t.zero_()
         self.vocal.reset_transient_state()
 
     @torch.no_grad()
@@ -105,6 +108,8 @@ class LivingBrain:
         self, packet: SensoryPacket
     ) -> Tuple[
         Optional[torch.Tensor],
+        torch.Tensor,
+        torch.Tensor,
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
@@ -132,28 +137,11 @@ class LivingBrain:
                 self._zero_scalar,
                 self._zero_scalar,
                 self._zero_scalar,
+                self._zero_scalar,
+                self._zero_scalar,
                 False,
             )
 
-        if self.cfg.direct_sensory_dim is not None:
-            if packet.direct_sensory is None:
-                raise ValueError("direct_sensory_dim is set, but packet.direct_sensory is None")
-            x = packet.direct_sensory.to(device=self.device, dtype=self.dtype).reshape(
-                self.cfg.direct_sensory_dim
-            )
-            proprio = (
-                packet.proprio.to(device=self.device, dtype=self.dtype).reshape(-1)
-                if packet.proprio is not None
-                else self._zero_proprio
-            )
-            pitch_norm = proprio[0].clamp(-1.0, 1.0) if proprio.numel() > 0 else self._zero_scalar
-            vy = proprio[4] if proprio.numel() > 4 else self._zero_scalar
-            in_water = proprio[7] if proprio.numel() > 7 else self._zero_scalar
-            return x, intero, audio, pitch_norm, vy, in_water, self._zero_scalar, False
-
-        assert self.retina is not None
-        vis = self.retina.encode(packet)
-        vis_richness = self.retina.last_vis_richness
         proprio = (
             packet.proprio.to(device=self.device, dtype=self.dtype).reshape(-1)
             if packet.proprio is not None
@@ -161,9 +149,27 @@ class LivingBrain:
         )
         pitch_norm = proprio[0].clamp(-1.0, 1.0) if proprio.numel() > 0 else self._zero_scalar
         vy = proprio[4] if proprio.numel() > 4 else self._zero_scalar
+        horiz_speed = (
+            torch.sqrt(proprio[3] * proprio[3] + proprio[5] * proprio[5] + 1e-8)
+            if proprio.numel() > 5
+            else self._zero_scalar
+        )
+        on_ground = proprio[6] if proprio.numel() > 6 else self._zero_scalar
         in_water = proprio[7] if proprio.numel() > 7 else self._zero_scalar
+
+        if self.cfg.direct_sensory_dim is not None:
+            if packet.direct_sensory is None:
+                raise ValueError("direct_sensory_dim is set, but packet.direct_sensory is None")
+            x = packet.direct_sensory.to(device=self.device, dtype=self.dtype).reshape(
+                self.cfg.direct_sensory_dim
+            )
+            return x, intero, audio, pitch_norm, vy, in_water, horiz_speed, on_ground, self._zero_scalar, False
+
+        assert self.retina is not None
+        vis = self.retina.encode(packet)
+        vis_richness = self.retina.last_vis_richness
         x = torch.cat([vis, audio, proprio, intero], dim=0)
-        return x, intero, audio, pitch_norm, vy, in_water, vis_richness, True
+        return x, intero, audio, pitch_norm, vy, in_water, horiz_speed, on_ground, vis_richness, True
 
     @torch.no_grad()
     def _core_awake_tensors(
@@ -174,6 +180,8 @@ class LivingBrain:
         pitch_norm: torch.Tensor,
         vy: torch.Tensor,
         in_water: torch.Tensor,
+        horiz_speed: torch.Tensor,
+        on_ground: torch.Tensor,
         vis_richness: torch.Tensor,
         has_vision: bool,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -201,6 +209,8 @@ class LivingBrain:
             in_water=in_water,
             vy=vy,
             air=air_t,
+            horiz_speed=horiz_speed,
+            on_ground=on_ground,
         )
         speak_gate_t, speak_word_id_t, _ = self.vocal.step_tensors(
             z_H=self.hierarchy.z_H,
@@ -313,6 +323,8 @@ class LivingBrain:
         pitch_norm: torch.Tensor,
         vy: torch.Tensor,
         in_water: torch.Tensor,
+        horiz_speed: torch.Tensor,
+        on_ground: torch.Tensor,
         vis_richness: torch.Tensor,
         has_vision: bool,
     ) -> None:
@@ -322,6 +334,8 @@ class LivingBrain:
         self._cg_in_pitch = pitch_norm.detach().clone()
         self._cg_in_vy = vy.detach().clone()
         self._cg_in_water = in_water.detach().clone()
+        self._cg_in_hspeed = horiz_speed.detach().clone()
+        self._cg_in_ground = on_ground.detach().clone()
         self._cg_in_rich = vis_richness.detach().clone()
         self._cg_plasticity_flag = self.cfg.plasticity_enabled
         self._cg_has_vision_flag = has_vision
@@ -336,6 +350,8 @@ class LivingBrain:
                 self._cg_in_pitch,
                 self._cg_in_vy,
                 self._cg_in_water,
+                self._cg_in_hspeed,
+                self._cg_in_ground,
                 self._cg_in_rich,
                 has_vision,
             )
@@ -359,6 +375,8 @@ class LivingBrain:
                 self._cg_in_pitch,
                 self._cg_in_vy,
                 self._cg_in_water,
+                self._cg_in_hspeed,
+                self._cg_in_ground,
                 self._cg_in_rich,
                 has_vision,
             )
@@ -507,7 +525,18 @@ class LivingBrain:
     ) -> Tuple[MotorCommand, BrainTelemetry]:
         """Advance the living brain by one biological tick (zero backprop, O(1) memory, 1 GPU sync)."""
         t0 = time.perf_counter()
-        x_sens, intero, audio, pitch_norm, vy, in_water, vis_richness, has_vision = self._assemble_sensory(packet)
+        (
+            x_sens,
+            intero,
+            audio,
+            pitch_norm,
+            vy,
+            in_water,
+            horiz_speed,
+            on_ground,
+            vis_richness,
+            has_vision,
+        ) = self._assemble_sensory(packet)
         is_dreaming = (not packet.sensory_present) or (x_sens is None)
 
         if not is_dreaming and self._use_cuda_graph:
@@ -523,7 +552,16 @@ class LivingBrain:
             if not self._cg_ready and self.motor._has_prev and self._cg_warmup_count >= 2:
                 try:
                     self._capture_awake_graphs(
-                        x_sens, intero, audio, pitch_norm, vy, in_water, vis_richness, has_vision
+                        x_sens,
+                        intero,
+                        audio,
+                        pitch_norm,
+                        vy,
+                        in_water,
+                        horiz_speed,
+                        on_ground,
+                        vis_richness,
+                        has_vision,
                     )
                 except Exception:
                     self._use_cuda_graph = False
@@ -532,6 +570,7 @@ class LivingBrain:
                 assert self._cg_in_x is not None and self._cg_in_intero is not None
                 assert self._cg_in_audio is not None and self._cg_in_pitch is not None
                 assert self._cg_in_vy is not None and self._cg_in_water is not None
+                assert self._cg_in_hspeed is not None and self._cg_in_ground is not None
                 assert self._cg_in_rich is not None
                 assert self._cg_out_packed is not None and self._cg_out_pred is not None
                 self._cg_in_x.copy_(x_sens)
@@ -540,6 +579,8 @@ class LivingBrain:
                 self._cg_in_pitch.copy_(pitch_norm)
                 self._cg_in_vy.copy_(vy)
                 self._cg_in_water.copy_(in_water)
+                self._cg_in_hspeed.copy_(horiz_speed)
+                self._cg_in_ground.copy_(on_ground)
                 self._cg_in_rich.copy_(vis_richness)
                 self.hierarchy.tick += 1
                 self._cg_graph.replay()
@@ -550,14 +591,32 @@ class LivingBrain:
             else:
                 self._cg_warmup_count += 1
                 packed, pred_sens = self._core_awake_tensors(
-                    x_sens, intero, audio, pitch_norm, vy, in_water, vis_richness, has_vision
+                    x_sens,
+                    intero,
+                    audio,
+                    pitch_norm,
+                    vy,
+                    in_water,
+                    horiz_speed,
+                    on_ground,
+                    vis_richness,
+                    has_vision,
                 )
                 if self.hierarchy.tick % 8 == 0:
                     self.hierarchy._enforce_weight_norms_t()
         elif not is_dreaming:
             assert x_sens is not None
             packed, pred_sens = self._core_awake_tensors(
-                x_sens, intero, audio, pitch_norm, vy, in_water, vis_richness, has_vision
+                x_sens,
+                intero,
+                audio,
+                pitch_norm,
+                vy,
+                in_water,
+                horiz_speed,
+                on_ground,
+                vis_richness,
+                has_vision,
             )
             if self.hierarchy.tick % 8 == 0:
                 self.hierarchy._enforce_weight_norms_t()
@@ -644,7 +703,7 @@ class LivingBrain:
         Returns (predicted_motor_before_update, telemetry_with_predicted_hold_gates).
         """
         t0 = time.perf_counter()
-        x_sens, intero, _audio, pitch_norm, _vy, _in_water, vis_richness, _ = self._assemble_sensory(packet)
+        x_sens, intero, _audio, pitch_norm, _vy, _in_water, _hs, _og, vis_richness, _ = self._assemble_sensory(packet)
         if x_sens is None:
             raise ValueError("imitate_step requires sensory_present=True and valid sensory payload")
 
