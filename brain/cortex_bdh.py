@@ -8,8 +8,7 @@ Key upgrade for eternal 24x7 living brain:
   - Converts parallel `(QR @ KR^T) @ V` into a strictly O(1) recurrent fast-weight
     matrix `sigma` [n_heads, d_v, d_k] updated inline via Lyapunov-stable Delta Rule:
         sigma_t = (1 - alpha) * sigma_{t-1} + eta_eff * (v_t - sigma_{t-1} k_t) k_t^T
-  - Zero global backpropagation, zero KV-cache growth, provable contraction for
-    ||k_t||_2 = 1 and 0 < eta_eff < 1.
+  - Zero global backpropagation, zero KV-cache growth, zero hot-path GPU-CPU sync.
 """
 
 from __future__ import annotations
@@ -18,7 +17,7 @@ import math
 from typing import Tuple
 import torch
 
-from brain.homeostasis import HomeostaticKWTA, cortical_normalized_entropy, normalize_rows_
+from brain.homeostasis import HomeostaticKWTA, cortical_normalized_entropy_t, normalize_rows_t_
 
 
 class BDHPlasticCortex:
@@ -67,8 +66,8 @@ class BDHPlasticCortex:
         self.W_dec = (
             torch.randn((n_cortex, d_model), generator=generator, dtype=torch.float32) * dec_scale
         ).to(device=self.device, dtype=self.dtype)
-        normalize_rows_(self.W_enc.T, max_weight_norm)
-        normalize_rows_(self.W_dec, max_weight_norm)
+        normalize_rows_t_(self.W_enc.T, max_weight_norm)
+        normalize_rows_t_(self.W_dec, max_weight_norm)
 
         # O(1) constant-memory Hebbian fast-weight associative state
         self.sigma = torch.zeros(
@@ -89,7 +88,12 @@ class BDHPlasticCortex:
 
         self.last_sparse = torch.zeros(n_cortex, device=self.device, dtype=self.dtype)
         self.last_keys = torch.zeros((n_heads, self.d_k), device=self.device, dtype=self.dtype)
-        self.last_entropy: float = 0.0
+        self.last_entropy_t = torch.zeros((), device=self.device, dtype=self.dtype)
+        self._zero_scalar = torch.zeros((), device=self.device, dtype=self.dtype)
+
+    @property
+    def last_entropy(self) -> float:
+        return float(self.last_entropy_t.item())
 
     def _pad_val(self, v: torch.Tensor) -> torch.Tensor:
         if self.d_val_pad == self.d_val:
@@ -107,10 +111,10 @@ class BDHPlasticCortex:
         norms = keys.norm(dim=-1, keepdim=True)
         keys = keys / (norms + 1e-6)
 
-        self.last_sparse = sparse
-        self.last_keys = keys
-        self.last_entropy = cortical_normalized_entropy(sparse, self.homeostasis.k)
-        return sparse, keys
+        self.last_sparse.copy_(sparse)
+        self.last_keys.copy_(keys)
+        self.last_entropy_t.copy_(cortical_normalized_entropy_t(sparse, self.homeostasis.k))
+        return self.last_sparse, self.last_keys
 
     @torch.no_grad()
     def predict(self, keys: torch.Tensor | None = None) -> torch.Tensor:
@@ -127,49 +131,64 @@ class BDHPlasticCortex:
         return torch.matmul(s_norm, self.W_dec)
 
     @torch.no_grad()
-    def update_fast(
+    def update_fast_t(
         self,
         keys: torch.Tensor,
         v_target: torch.Tensor,
-        modulator: float,
+        modulator: torch.Tensor | float,
         plasticity_enabled: bool = True,
-    ) -> float:
-        """Surprise-gated Delta-Rule inline fast-weight update (zero backprop)."""
+    ) -> torch.Tensor:
+        """Zero-sync surprise-gated Delta-Rule inline fast-weight update (returns 0-D tensor)."""
         if not plasticity_enabled:
-            return 0.0
+            return self._zero_scalar
 
         v_hat_h = torch.einsum("hvk,hk->hv", self.sigma, keys)
         v_tgt_h = self._pad_val(v_target)
         delta_h = v_tgt_h - v_hat_h
-        err_mse = float((delta_h * delta_h).mean().item())
-        if err_mse < self.error_deadzone:
-            return 0.0
+        err_mse = (delta_h * delta_h).mean()
+        active = (err_mse >= self.error_deadzone).to(self.dtype)
 
-        # Modulated learning rate strictly capped < 0.95 for guaranteed contraction
-        eta_eff = min(0.95, self.eta_fast * (0.35 + 0.65 * modulator))
-        alpha_eff = self.alpha_fast * (0.5 + 0.5 * modulator)
+        if isinstance(modulator, torch.Tensor):
+            mod_t = modulator
+        else:
+            mod_t = torch.tensor(float(modulator), device=self.device, dtype=self.dtype)
+
+        # Modulated learning rate strictly capped <= 0.95 for guaranteed contraction
+        eta_eff = (self.eta_fast * (0.35 + 0.65 * mod_t)).clamp(max=0.95) * active
+        alpha_eff = (self.alpha_fast * (0.5 + 0.5 * mod_t)) * active
 
         self.sigma.mul_(1.0 - alpha_eff)
         update = torch.einsum("hv,hk->hvk", delta_h, keys)
-        self.sigma.add_(update, alpha=eta_eff)
+        self.sigma.add_(update * eta_eff)
 
         # Soft Frobenius norm guard against numerical drift over millions of ticks
         self.sigma.clamp_(-12.0, 12.0)
-        return float((eta_eff * update.norm()).item())
+        return eta_eff * update.norm()
+
+    @torch.no_grad()
+    def update_fast(
+        self,
+        keys: torch.Tensor,
+        v_target: torch.Tensor,
+        modulator: torch.Tensor | float,
+        plasticity_enabled: bool = True,
+    ) -> float:
+        return float(self.update_fast_t(keys, v_target, modulator, plasticity_enabled).item())
 
     @torch.no_grad()
     def decay_fast(self, factor: float = 0.998) -> None:
         """Gentle synaptic downscaling during sleep/dream consolidation."""
         self.sigma.mul_(factor)
 
-    def max_norm(self) -> float:
-        return float(
-            max(
-                self.W_enc.norm(dim=0).max().item(),
-                self.W_dec.norm(dim=1).max().item(),
-                self.sigma.abs().max().item(),
-            )
+    @torch.no_grad()
+    def max_norm_t(self) -> torch.Tensor:
+        return torch.maximum(
+            torch.maximum(self.W_enc.norm(dim=0).max(), self.W_dec.norm(dim=1).max()),
+            self.sigma.abs().max(),
         )
+
+    def max_norm(self) -> float:
+        return float(self.max_norm_t().item())
 
     def state_dict(self) -> dict:
         return {

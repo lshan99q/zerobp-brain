@@ -3,8 +3,8 @@
 Provides:
   - HomeostaticKWTA: Top-k lateral inhibition + adaptive firing thresholds +
     neural adaptation fatigue (guarantees fixed sparsity & 0 dead neurons).
-  - normalize_rows_: Oja / L2 row-norm bound preventing weight explosion.
-  - cortical_normalized_entropy: CTM-inspired certainty / confusion metric.
+  - normalize_rows_: Oja / L2 row-norm bound preventing weight explosion (zero GPU-CPU sync).
+  - cortical_normalized_entropy_t / cortical_normalized_entropy: CTM-inspired certainty metric.
 """
 
 from __future__ import annotations
@@ -15,24 +15,36 @@ import torch.nn.functional as F
 
 
 @torch.no_grad()
-def normalize_rows_(weight: torch.Tensor, max_norm: float) -> float:
-    """In-place L2 row-norm ceiling; returns current maximum row norm."""
+def normalize_rows_t_(weight: torch.Tensor, max_norm: float) -> torch.Tensor:
+    """In-place L2 row-norm ceiling; returns current maximum row norm as a 0-D tensor (no sync)."""
     norms = weight.norm(dim=-1, keepdim=True)
     scale = torch.clamp(max_norm / (norms + 1e-8), max=1.0)
     weight.mul_(scale)
-    return float(norms.max().item())
+    return norms.max()
+
+
+@torch.no_grad()
+def normalize_rows_(weight: torch.Tensor, max_norm: float) -> float:
+    """In-place L2 row-norm ceiling; returns current maximum row norm as Python float."""
+    return float(normalize_rows_t_(weight, max_norm).item())
+
+
+@torch.no_grad()
+def cortical_normalized_entropy_t(sparse_act: torch.Tensor, k_active: int) -> torch.Tensor:
+    """Branchless, zero-sync CTM-inspired normalized entropy in [0, 1] as a 0-D tensor."""
+    if k_active <= 1:
+        return sparse_act.new_zeros(())
+    total = sparse_act.sum()
+    p = sparse_act / (total + 1e-8)
+    ent = -(p * torch.log(p.clamp_min(1e-12))).sum()
+    norm_ent = (ent / math.log(float(k_active))).clamp(0.0, 1.0)
+    return torch.where(total > 1e-8, norm_ent, sparse_act.new_zeros(()))
 
 
 @torch.no_grad()
 def cortical_normalized_entropy(sparse_act: torch.Tensor, k_active: int) -> float:
     """CTM-inspired normalized entropy in [0, 1] over active sparse winners."""
-    total = sparse_act.sum()
-    if total <= 1e-8 or k_active <= 1:
-        return 0.0
-    p = sparse_act / total
-    mask = p > 1e-12
-    ent = -(p[mask] * torch.log(p[mask])).sum()
-    return float((ent / math.log(float(k_active))).clamp(0.0, 1.0).item())
+    return float(cortical_normalized_entropy_t(sparse_act, k_active).item())
 
 
 class HomeostaticKWTA:
@@ -61,18 +73,18 @@ class HomeostaticKWTA:
         self.r_ema = torch.full((n_neurons,), target_sparsity, device=device, dtype=dtype)
         self.fatigue = torch.zeros(n_neurons, device=device, dtype=dtype)
         self.fire_counts = torch.zeros(n_neurons, device=device, dtype=torch.int64)
+        self._ones_k = torch.ones(self.k, device=device, dtype=torch.int64)
 
     @torch.no_grad()
     def __call__(self, pre_act: torch.Tensor, update_stats: bool = True) -> torch.Tensor:
-        """Apply adaptive threshold, fatigue, and exact Top-k lateral inhibition."""
+        """Apply adaptive threshold, fatigue, and exact Top-k lateral inhibition (zero GPU sync)."""
         effective = pre_act - self.theta - self.fatigue
         top_vals, top_idx = torch.topk(effective, self.k, largest=True, sorted=False)
 
-        # Keep strictly positive magnitudes for winning k neurons (guarantees alive sparse code)
+        # Keep strictly positive magnitudes for winning k neurons without CPU sync
         pos_vals = F.relu(top_vals)
-        if float(pos_vals.sum().item()) <= 1e-6:
-            shifted = top_vals - top_vals.min() + 0.05
-            pos_vals = shifted
+        shifted = top_vals - top_vals.min() + 0.05
+        pos_vals = torch.where(pos_vals.sum() > 1e-6, pos_vals, shifted)
 
         sparse = torch.zeros_like(pre_act)
         sparse.scatter_(0, top_idx, pos_vals)
@@ -80,7 +92,7 @@ class HomeostaticKWTA:
         if update_stats:
             fired = torch.zeros_like(pre_act)
             fired.scatter_(0, top_idx, 1.0)
-            self.fire_counts.scatter_add_(0, top_idx, torch.ones_like(top_idx, dtype=torch.int64))
+            self.fire_counts.scatter_add_(0, top_idx, self._ones_k)
 
             # Homeostatic threshold control: under-firing neurons lower theta -> 0 dead neurons
             self.r_ema.mul_(1.0 - self.homeo_ema).add_(fired, alpha=self.homeo_ema)
@@ -89,7 +101,7 @@ class HomeostaticKWTA:
 
             # Short-term adaptation fatigue prevents attractor lock-in during dreaming
             self.fatigue.mul_(self.fatigue_decay).add_(fired, alpha=self.fatigue_rate)
-            self.fatigue.clamp_(0.0, 2.5)
+            self.fatigue.clamp_(0.0, 3.0)
 
         return sparse
 
@@ -97,9 +109,11 @@ class HomeostaticKWTA:
     def active_sparsity(self) -> float:
         return float(self.k) / float(self.n_neurons)
 
+    def dead_neuron_count_t(self) -> torch.Tensor:
+        return (self.fire_counts == 0).sum()
+
     def dead_neuron_count(self) -> int:
-        """Neurons that have never fired so far."""
-        return int((self.fire_counts == 0).sum().item())
+        return int(self.dead_neuron_count_t().item())
 
     def state_dict(self) -> dict:
         return {

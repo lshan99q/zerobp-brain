@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "living_body_mod",
+  "version": "${version}",
+  "name": "LivingBodyMod",
+  "description": "Pure biological sensory/motor Fabric 1.21.1 bridge for ZeroBP LivingBrain (no semantic cheats).",
+  "authors": ["zerobp-brain"],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "ai.zerobp.livingbody.LivingBodyMod"
+    ]
+  },
+  "mixins": [
+    "living_body_mod.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.1",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}

@@ -108,5 +108,8 @@ class BrainTelemetry:
     dead_neurons_h: int
     step_ms: float
     is_dreaming: bool
+    vis_richness: float = 0.0
+    pitch_norm: float = 0.0
+    yaw_spin_ema: float = 0.0
     predicted_sensory: Optional[torch.Tensor] = field(default=None, repr=False)
     z_h_snapshot: Optional[torch.Tensor] = field(default=None, repr=False)

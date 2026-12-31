@@ -8,7 +8,19 @@ venv/
 dist/
 build/
 *.pt
+*.pt.tmp
 *.pth
 *.safetensors
+*.log
+*.jar
 .DS_Store
 Thumbs.db
+
+# WP-2 Minecraft runtime, worlds, and Gradle build artifacts
+deploy/mc-server/
+deploy/mc-client/
+bridge/fabric-living-body/.gradle/
+bridge/fabric-living-body/build/
+bridge/fabric-living-body/run/
+bridge/fabric-living-body/.idea/
+bridge/fabric-living-body/*.iml

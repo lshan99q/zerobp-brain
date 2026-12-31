@@ -108,16 +108,24 @@ class RetinaV1:
             dtype=self.dtype,
         )
         self._prev_periph_lum: Optional[torch.Tensor] = None
+        self.last_vis_richness: torch.Tensor = torch.zeros((), device=self.device, dtype=self.dtype)
+        self._inv_255: torch.Tensor = torch.tensor(1.0 / 255.0, device=self.device, dtype=self.dtype)
+        self._inv_127: torch.Tensor = torch.tensor(1.0 / 127.0, device=self.device, dtype=self.dtype)
+        self._one: torch.Tensor = torch.tensor(1.0, device=self.device, dtype=self.dtype)
 
     def reset_temporal_state(self) -> None:
         self._prev_periph_lum = None
 
     def _normalize_image(self, img: torch.Tensor) -> torch.Tensor:
+        is_u8 = img.dtype == torch.uint8
         t = img.to(device=self.device, dtype=self.dtype)
         if t.ndim == 3:
             t = t.unsqueeze(0)
-        if t.max() > 1.5:
-            t = t / 255.0
+        if is_u8:
+            t = t * self._inv_255
+        else:
+            scale = torch.where(t.max() > 1.5, self._inv_255, self._one)
+            t = t * scale
         return t.clamp(0.0, 1.0)
 
     def _extract_streams(
@@ -128,11 +136,15 @@ class RetinaV1:
             fovea = self._normalize_image(packet.vision_fovea)
             periph = self._normalize_image(packet.vision_periph)
             if packet.vision_delta is not None:
+                is_i8 = packet.vision_delta.dtype == torch.int8
                 delta = packet.vision_delta.to(device=self.device, dtype=self.dtype)
                 if delta.ndim == 3:
                     delta = delta.unsqueeze(0)
-                if delta.abs().max() > 1.5:
-                    delta = delta / 127.0
+                if is_i8:
+                    delta = delta * self._inv_127
+                else:
+                    scale_d = torch.where(delta.abs().max() > 1.5, self._inv_127, self._one)
+                    delta = delta * scale_d
             else:
                 lum_p = 0.299 * periph[:, 0:1] + 0.587 * periph[:, 1:2] + 0.114 * periph[:, 2:3]
                 if self._prev_periph_lum is not None and self._prev_periph_lum.shape == lum_p.shape:
@@ -169,6 +181,11 @@ class RetinaV1:
     def encode(self, packet: SensoryPacket) -> torch.Tensor:
         """Encode any-resolution visual stream into fixed 768-dim optic nerve vector."""
         fovea, periph, delta = self._extract_streams(packet)
+        # Pure biological retinal spatial contrast across visual field (blank sky/wall ~0.0, rich terrain ~0.12-0.25)
+        self.last_vis_richness.copy_(
+            0.5 * fovea.std(dim=(2, 3), unbiased=False).mean()
+            + 0.5 * periph.std(dim=(2, 3), unbiased=False).mean()
+        )
 
         if self.cfg.retina_mode == "raw":
             # Raw baseline: direct adaptive spatial pooling of RGB + delta -> 768 dims

@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ZeroBP LivingBrain — Read-Only EEG &amp; Dream Observatory (:8088)</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="top-bar">
+    <div class="brand">
+      <span class="dot" id="conn-dot"></span>
+      <h1>LivingBrain Observatory</h1>
+      <span class="pill pill-ro">READ-ONLY</span>
+      <span class="pill" id="state-badge">INIT</span>
+      <span class="pill pill-warn hidden" id="amnesia-badge">ABLATION: AMNESIA (eta=0)</span>
+    </div>
+    <div class="header-metrics">
+      <div class="metric-chip"><span class="k">TICK</span><span class="v mono" id="m-tick">0</span></div>
+      <div class="metric-chip"><span class="k">WORLD SPEED</span><span class="v mono" id="m-speed">1.0x (20 TPS)</span></div>
+      <div class="metric-chip"><span class="k">MEASURED TPS</span><span class="v mono" id="m-tps">0.0</span></div>
+      <div class="metric-chip"><span class="k">STEP LATENCY</span><span class="v mono" id="m-step">0.00 ms</span></div>
+      <div class="metric-chip"><span class="k">RETINA</span><span class="v mono" id="m-retina">1280x720</span></div>
+    </div>
+  </header>
+
+  <main class="grid">
+    <section class="card card-wide">
+      <div class="card-head">
+        <h2>真实视野 vs 脑内预测 / 梦境（Dual-Screen Retinal &amp; Top-Down Dream Canvas）</h2>
+        <span class="sub mono" id="vision-sub">v1_prewired | cuda:0</span>
+      </div>
+      <div class="dual-vision">
+        <div class="vision-pane">
+          <div class="pane-label">LEFT: 真实感官输入（Fovea 192x192 + Periphery 128x72）</div>
+          <canvas id="canvas-real" width="540" height="220"></canvas>
+        </div>
+        <div class="vision-pane">
+          <div class="pane-label">RIGHT: 脑内自顶向下预测 / 自主梦境（decode_dream_preview）</div>
+          <canvas id="canvas-dream" width="540" height="220"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>自由能 &amp; 惊奇度心电图（Free Energy &amp; Surprise ECG）</h2>
+        <div class="legend" id="fe-legend"></div>
+      </div>
+      <canvas id="canvas-fe" class="chart-canvas" width="600" height="210"></canvas>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>记忆烙印监视器（Fast/Slow Plasticity Delta）</h2>
+        <div class="legend" id="mem-legend"></div>
+      </div>
+      <canvas id="canvas-mem" class="chart-canvas" width="600" height="210"></canvas>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>稳态健康 &amp; 肌肉输出观测（Homeostasis &amp; 8-DOF Motor）</h2>
+        <span class="sub mono" id="ckpt-info">ckpt: 0</span>
+      </div>
+      <div class="health-grid">
+        <div class="stat-box"><span class="k">Sparsity L (tgt 5%)</span><span class="v mono" id="h-spl">0.00%</span></div>
+        <div class="stat-box"><span class="k">Sparsity H (tgt 5%)</span><span class="v mono" id="h-sph">0.00%</span></div>
+        <div class="stat-box"><span class="k">Dead Neurons (L / H)</span><span class="v mono" id="h-dead">0 / 0</span></div>
+        <div class="stat-box"><span class="k">Max Weight Norm</span><span class="v mono" id="h-norm">0.000</span></div>
+        <div class="stat-box"><span class="k">Cortical Entropy</span><span class="v mono" id="h-ent">0.000</span></div>
+        <div class="stat-box"><span class="k">Online Players</span><span class="v mono" id="h-players">-</span></div>
+      </div>
+      <div class="motor-panel" id="motor-bars"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>慢皮层思维轨迹（z_H 2D Orthogonal Projection Trail）</h2>
+        <span class="sub mono" id="zh-coord">(0.000, 0.000)</span>
+      </div>
+      <canvas id="canvas-zh" class="chart-canvas" width="600" height="240"></canvas>
+    </section>
+  </main>
+
+  <footer class="footer mono">
+    <span>ZeroBP LivingBrain WP-2 | Pure Neural O(1) VRAM | Zero-BP Runtime | Strictly Read-Only Telemetry</span>
+    <span id="stream-status">Connecting SSE...</span>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

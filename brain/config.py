@@ -70,6 +70,17 @@ class BrainConfig:
     motor_explore_std: float = 0.18
     beta_curiosity: float = 0.25
     lambda_action_cost: float = 0.01
+    # --- WP-2.1 Biological Neck Comfort, Goldilocks Curiosity & Vestibular Balance ---
+    neck_comfort_threshold: float = 0.35
+    neck_strain_weight: float = 0.60
+    neck_recenter_gain: float = 0.08
+    vis_richness_good: float = 0.08
+    vis_richness_bore: float = 0.06
+    boredom_penalty_weight: float = 0.35
+    yaw_spin_ema_alpha: float = 0.08
+    vestibular_dizzy_weight: float = 0.50
+    camera_cost_multiplier: float = 2.5
+    camera_weight_decay: float = 0.9995
 
     # --- Runtime & V100 Safety ---
     device: str = "cpu"
