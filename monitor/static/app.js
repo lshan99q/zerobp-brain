@@ -268,6 +268,38 @@
     drawLineChart('canvas-mem', 'mem-legend', snap.history || [], MEM_SERIES);
     drawZhTrajectory(snap.zh_trail || [], isDream);
     renderMotors(lat.motor);
+    renderVocalAndWater(lat, snap.vocal_events || []);
+  }
+
+  function renderVocalAndWater(lat, events) {
+    const gate = Number(lat.speak_gate || 0);
+    const inWater = Number(lat.in_water || 0) > 0.5;
+    const airPct = Math.round(Math.max(0, Math.min(1, Number(lat.air_level ?? 1))) * 100);
+    const heard = Array.isArray(lat.heard_words) && lat.heard_words.length ? lat.heard_words.join(" ") : "-";
+    if ($("v-gate")) $("v-gate").textContent = gate.toFixed(3);
+    if ($("v-heard")) $("v-heard").textContent = heard;
+    if ($("v-water")) {
+      const el = $("v-water");
+      el.textContent = `${inWater ? "IN WATER" : "DRY"} / ${airPct}%`;
+      el.className = "v mono " + (inWater && airPct < 70 ? "bad-text" : "ok-text");
+    }
+    if ($("vocal-sub")) {
+      $("vocal-sub").textContent = `gate=${gate.toFixed(3)} | air=${airPct}% | ${inWater ? "swimming" : "dry"}`;
+    }
+    const logEl = $("vocal-log");
+    if (logEl) {
+      if (!events.length) {
+        logEl.textContent = "（静默观察中 — 等待发声或同伴呼唤）";
+      } else {
+        const recent = events.slice(-10).reverse();
+        logEl.innerHTML = recent.map((ev) => {
+          const tag = ev.role === "spoken" ? "[LivingBrain 说]" : "[耳朵 听]";
+          const cls = ev.role === "spoken" ? "v-spoken" : "v-heard";
+          const safeTxt = String(ev.text || "").replace(/</g, "&lt;");
+          return `<div class="vocal-row"><span class="${cls}">${tag}</span> <span>${safeTxt}</span> <span class="v-meta">t=${ev.tick} g=${Number(ev.gate || 0).toFixed(2)}</span></div>`;
+        }).join("");
+      }
+    }
   }
 
   async function pollOnce() {

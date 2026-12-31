@@ -94,6 +94,28 @@ class BrainConfig:
     hold_drive_boost: float = 0.45
     motor_sparse_dream_decay: float = 0.9999
     eta_motor_consolidate: float = 0.0008
+    # --- WP-3B Underwater Interoception, Brainstem Swim Reflex & Online Hold Decay ---
+    water_vy_target: float = 0.06
+    water_submerge_weight: float = 1.0
+    water_reflex_gain: float = 1.8
+    water_reflex_air_thresh: float = 0.90
+    water_reflex_vy_thresh: float = 0.02
+    b_hold_online_decay: float = 0.9998
+    # --- WP-3B Zero-BP 32-Word Infant Vocal Cortex ---
+    vocal_vocab_size: int = 32
+    vocal_refractory_ticks: int = 60
+    vocal_gate_threshold: float = 0.65
+    vocal_silence_bias: float = -2.35
+    vocal_babble_std: float = 0.28
+    vocal_echo_threshold: float = 0.50
+    eta_vocal_echo: float = 0.30
+    alpha_vocal_echo: float = 1e-4
+    eta_vocal_slow: float = 0.02
+    eta_vocal_social: float = 0.035
+    eta_vocal_social_sparse: float = 0.14
+    vocal_trace_decay: float = 0.97
+    vocal_sparse_max_val: float = 6.0
+    vocal_dream_consolidate: float = 0.001
 
     # --- Runtime & V100 Safety ---
     device: str = "cpu"
@@ -115,6 +137,8 @@ class BrainConfig:
             raise ValueError("eta_fast must lie in [0, 0.98] for Lyapunov stability")
         if not (0.0 <= self.eta_motor_sparse <= 0.85):
             raise ValueError("eta_motor_sparse must lie in [0, 0.85] for Lyapunov stability")
+        if not (0.0 <= self.eta_vocal_echo <= 0.85):
+            raise ValueError("eta_vocal_echo must lie in [0, 0.85] for Lyapunov stability")
 
     @property
     def sensory_dim(self) -> int:

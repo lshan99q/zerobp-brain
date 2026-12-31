@@ -5,7 +5,7 @@ STATE_DIR="${ZEROBP_STATE_DIR:-$HOME/.local/share/zerobp-brain}"
 RUN_DIR="$STATE_DIR/run"
 
 echo "=== ZeroBP LivingBrain 24x7 Status ==="
-for svc in brain_daemon mc_server time_chamber mc_client xvfb; do
+for svc in brain_daemon mc_server time_chamber mc_client xvfb tutor_npc; do
   pidfile="$RUN_DIR/${svc}.pid"
   if [ -f "$pidfile" ]; then
     pid="$(cat "$pidfile" 2>/dev/null || true)"

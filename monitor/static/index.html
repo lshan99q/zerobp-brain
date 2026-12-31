@@ -81,10 +81,25 @@
       </div>
       <canvas id="canvas-zh" class="chart-canvas" width="600" height="240"></canvas>
     </section>
+
+    <section class="card card-wide">
+      <div class="card-head">
+        <h2>发声皮层、听觉回声与水下体感（Vocal Cortex, 32-Word Ear &amp; Water Reflex）</h2>
+        <span class="sub mono" id="vocal-sub">gate=0.000 | air=100% | dry</span>
+      </div>
+      <div class="vocal-grid">
+        <div class="vocal-stats">
+          <div class="stat-box"><span class="k">Speak Gate (thresh 0.65)</span><span class="v mono" id="v-gate">0.000</span></div>
+          <div class="stat-box"><span class="k">Ear Echo (Heard)</span><span class="v mono" id="v-heard">-</span></div>
+          <div class="stat-box"><span class="k">Water / Air</span><span class="v mono" id="v-water">DRY / 100%</span></div>
+        </div>
+        <div class="vocal-log mono" id="vocal-log">（静默观察中 — 等待发声或同伴呼唤）</div>
+      </div>
+    </section>
   </main>
 
   <footer class="footer mono">
-    <span>ZeroBP LivingBrain WP-2 | Pure Neural O(1) VRAM | Zero-BP Runtime | Strictly Read-Only Telemetry</span>
+    <span>ZeroBP LivingBrain WP-3B | Pure Neural O(1) VRAM | Zero-BP Runtime | Strictly Read-Only Telemetry</span>
     <span id="stream-status">Connecting SSE...</span>
   </footer>
 

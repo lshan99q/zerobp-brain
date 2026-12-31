@@ -15,16 +15,23 @@ from contracts.io_contract import MotorCommand, SensoryPacket
 
 MAGIC_SENSORY = b"LBS1"
 MAGIC_MOTOR = b"LBM1"
+MAGIC_MOTOR_V2 = b"LBM2"
+
+FLAG_SENSORY_PRESENT = 1
+FLAG_SUPPORTS_LBM2 = 2
 
 # Header: magic(4s), tick_id(Q), flags(B), audio_dim(H), proprio_dim(H), intero_dim(H),
 #         fovea_w(H), fovea_h(H), periph_w(H), periph_h(H)
 _SENSORY_HEADER = struct.Struct("<4sQBHHHHHHH")
-_MOTOR_STRUCT = struct.Struct("<4sQ8f")
+_MOTOR_STRUCT = struct.Struct("<4sQ8f")          # LBM1: 44 bytes
+_MOTOR_V2_STRUCT = struct.Struct("<4sQ8fhfH")    # LBM2: 52 bytes (+ speak_word_id, speak_gate, reserved)
 
 
 def encode_sensory_packet(packet: SensoryPacket) -> bytes:
     """Serialize a SensoryPacket with dynamic resolution header to raw bytes."""
-    flags = 1 if packet.sensory_present else 0
+    flags = (FLAG_SENSORY_PRESENT if packet.sensory_present else 0) | (
+        FLAG_SUPPORTS_LBM2 if packet.supports_lbm2 else 0
+    )
 
     def _to_u8_chw(t: torch.Tensor | None) -> Tuple[int, int, bytes]:
         if t is None:
@@ -157,7 +164,7 @@ def decode_sensory_packet(payload: bytes, device: str | torch.device = "cpu") ->
         )
 
     return SensoryPacket(
-        sensory_present=bool(flags & 1),
+        sensory_present=bool(flags & FLAG_SENSORY_PRESENT),
         vision_fovea=vision_fovea,
         vision_periph=vision_periph,
         vision_delta=vision_delta,
@@ -165,11 +172,16 @@ def decode_sensory_packet(payload: bytes, device: str | torch.device = "cpu") ->
         proprio=proprio,
         intero=intero,
         tick_id=tick_id,
+        supports_lbm2=bool(flags & FLAG_SUPPORTS_LBM2),
     )
 
 
-def encode_motor_command(cmd: MotorCommand, tick_id: int = 0) -> bytes:
-    """Serialize an 8-DOF MotorCommand to 44 bytes (32B payload + 12B header)."""
+def encode_motor_command(cmd: MotorCommand, tick_id: int = 0, *, version: int = 1) -> bytes:
+    """Serialize MotorCommand to LBM1 (44B, default for backward compat) or LBM2 (52B, with vocal mouth)."""
+    if version == 2:
+        return encode_motor_command_v2(cmd, tick_id=tick_id)
+    if version != 1:
+        raise ValueError(f"Unsupported motor protocol version: {version!r}")
     return _MOTOR_STRUCT.pack(
         MAGIC_MOTOR,
         int(tick_id),
@@ -184,11 +196,42 @@ def encode_motor_command(cmd: MotorCommand, tick_id: int = 0) -> bytes:
     )
 
 
+def encode_motor_command_v2(cmd: MotorCommand, tick_id: int = 0) -> bytes:
+    """Serialize an 8-DOF MotorCommand + vocal output to LBM2 (52 bytes: <4sQ8fhfH)."""
+    word_id = max(-32768, min(32767, int(cmd.speak_word_id)))
+    return _MOTOR_V2_STRUCT.pack(
+        MAGIC_MOTOR_V2,
+        int(tick_id),
+        float(cmd.d_yaw),
+        float(cmd.d_pitch),
+        float(cmd.move_fb),
+        float(cmd.move_lr),
+        float(cmd.jump),
+        float(cmd.sneak),
+        float(cmd.attack),
+        float(cmd.use),
+        word_id,
+        float(cmd.speak_gate),
+        0,
+    )
+
+
 def decode_motor_command(payload: bytes) -> Tuple[int, MotorCommand]:
-    """Deserialize raw motor bytes into `(tick_id, MotorCommand)`."""
-    if len(payload) < _MOTOR_STRUCT.size:
-        raise ValueError("Motor payload shorter than expected")
-    magic, tick_id, *vals = _MOTOR_STRUCT.unpack_from(payload, 0)
-    if magic != MAGIC_MOTOR:
-        raise ValueError(f"Invalid motor magic: {magic!r}")
-    return tick_id, MotorCommand(*vals)
+    """Deserialize LBM1 (44B) or LBM2 (52B) motor bytes into `(tick_id, MotorCommand)`."""
+    if len(payload) < 4:
+        raise ValueError("Motor payload shorter than magic")
+    magic = payload[:4]
+    if magic == MAGIC_MOTOR:
+        if len(payload) < _MOTOR_STRUCT.size:
+            raise ValueError("LBM1 motor payload shorter than 44 bytes")
+        _, tick_id, *vals = _MOTOR_STRUCT.unpack_from(payload, 0)
+        return tick_id, MotorCommand(*vals)
+    if magic == MAGIC_MOTOR_V2:
+        if len(payload) < _MOTOR_V2_STRUCT.size:
+            raise ValueError("LBM2 motor payload shorter than 52 bytes")
+        _, tick_id, *rest = _MOTOR_V2_STRUCT.unpack_from(payload, 0)
+        muscles = rest[:8]
+        speak_word_id = int(rest[8])
+        speak_gate = float(rest[9])
+        return tick_id, MotorCommand(*muscles, speak_word_id=speak_word_id, speak_gate=speak_gate)
+    raise ValueError(f"Invalid motor magic: {magic!r}")

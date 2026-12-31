@@ -143,6 +143,30 @@ body {
 }
 .motor-fill { position: absolute; top: 0; bottom: 0; background: var(--cyan); }
 .motor-val { width: 46px; text-align: right; color: var(--text); }
+.vocal-grid {
+  display: grid;
+  grid-template-columns: 1fr 1.6fr;
+  gap: 12px;
+}
+.vocal-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.vocal-log {
+  background: #070a0f;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 8px 10px;
+  max-height: 112px;
+  overflow-y: auto;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.vocal-row { display: flex; gap: 8px; align-items: baseline; }
+.v-spoken { color: #34d399; font-weight: 600; }
+.v-heard { color: #38bdf8; font-weight: 600; }
+.v-meta { color: var(--muted); margin-left: auto; font-size: 10px; }
 .footer {
   display: flex;
   justify-content: space-between;

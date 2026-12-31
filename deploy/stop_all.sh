@@ -31,6 +31,7 @@ stop_pid() {
   rm -f "$pidfile"
 }
 
+stop_pid tutor_npc
 stop_pid mc_client
 stop_pid xvfb
 stop_pid time_chamber

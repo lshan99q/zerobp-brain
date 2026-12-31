@@ -27,7 +27,8 @@ import torch
 
 from brain.config import BrainConfig
 from brain.living_brain import LivingBrain
-from bridge.protocol import decode_sensory_packet, encode_motor_command
+from bridge.protocol import decode_sensory_packet, encode_motor_command, encode_motor_command_v2
+from contracts.protolang import word_id_to_text
 from contracts.io_contract import SensoryPacket
 from daemon.telemetry_store import TelemetryStore
 from monitor.web_server import ReadOnlyMonitorServer
@@ -240,6 +241,10 @@ class LivingBrainDaemon:
                 'yaw_spin_ema': point['yaw_spin_ema'],
                 'hold_attack': point.get('hold_attack', 0.0),
                 'hold_use': point.get('hold_use', 0.0),
+                'speak_gate': point.get('speak_gate', 0.0),
+                'speak_word_id': point.get('speak_word_id', -1),
+                'in_water': point.get('in_water', 0.0),
+                'air_level': point.get('air_level', 1.0),
                 'dw_fast_l': point['fast_weight_delta_l'],
                 'dw_slow': point['slow_weight_delta'],
                 'motor_state': motor,
@@ -284,10 +289,17 @@ class LivingBrainDaemon:
             real_fovea=pkt.vision_fovea if want_img else None,
             real_periph=pkt.vision_periph if want_img else None,
             dream_preview=dream_preview,
+            audio_fft=pkt.audio_fft,
             client_connected=True,
         )
+        if cmd.speak_word_id >= 0:
+            word_txt = word_id_to_text(cmd.speak_word_id) or str(cmd.speak_word_id)
+            LOGGER.info('VOCAL tick=%d word=%s (id=%d) gate=%.3f', telemetry.tick, word_txt, cmd.speak_word_id, cmd.speak_gate)
 
-        motor_payload = encode_motor_command(cmd, tick_id=pkt.tick_id)
+        if pkt.supports_lbm2:
+            motor_payload = encode_motor_command_v2(cmd, tick_id=pkt.tick_id)
+        else:
+            motor_payload = encode_motor_command(cmd, tick_id=pkt.tick_id)
         frame = _LEN_STRUCT.pack(len(motor_payload)) + motor_payload
         assert self._client_sock is not None
         _send_all(self._client_sock, frame)

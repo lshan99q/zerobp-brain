@@ -15,7 +15,7 @@ public final class NerveClient {
     private OutputStream out;
     private long lastReconnectAttemptMs = 0L;
     private final byte[] lenBuf = new byte[4];
-    private final byte[] motorBuf = new byte[NerveProtocol.MOTOR_PAYLOAD_BYTES];
+    private final byte[] motorBuf = new byte[NerveProtocol.MOTOR_V2_PAYLOAD_BYTES];
 
     public boolean isConnected() {
         return socket != null && socket.isConnected() && !socket.isClosed();
@@ -67,10 +67,11 @@ public final class NerveClient {
                     | ((lenBuf[1] & 0xFF) << 8)
                     | ((lenBuf[2] & 0xFF) << 16)
                     | ((lenBuf[3] & 0xFF) << 24);
-            if (payloadLen != NerveProtocol.MOTOR_PAYLOAD_BYTES) {
-                throw new IOException("Unexpected LBM1 length: " + payloadLen);
+            if (payloadLen != NerveProtocol.MOTOR_PAYLOAD_BYTES
+                    && payloadLen != NerveProtocol.MOTOR_V2_PAYLOAD_BYTES) {
+                throw new IOException("Unexpected LBM1/LBM2 length: " + payloadLen);
             }
-            in.readFully(motorBuf);
+            in.readFully(motorBuf, 0, payloadLen);
             return NerveProtocol.decodeMotorPayload(motorBuf, payloadLen);
         } catch (IOException e) {
             close();

@@ -16,6 +16,7 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 import torch
 
 from contracts.io_contract import BrainTelemetry, MotorCommand
+from contracts.protolang import decode_active_audio_words, word_id_to_text
 
 
 def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
@@ -73,6 +74,8 @@ class TelemetryStore:
         self._history: Deque[Dict[str, Any]] = collections.deque(maxlen=history_len)
         self._zh_trail: Deque[List[float]] = collections.deque(maxlen=zh_trail_len)
         self._tick_timestamps: Deque[float] = collections.deque(maxlen=200)
+        self._vocal_events: Deque[Dict[str, Any]] = collections.deque(maxlen=32)
+        self._last_heard_set: Tuple[str, ...] = ()
         self._image_interval_sec = float(image_interval_sec)
         self._last_image_ts: float = 0.0
         self._last_dream_state: Optional[bool] = None
@@ -134,6 +137,12 @@ class TelemetryStore:
             'yaw_spin_ema': 0.0,
             'hold_attack': 0.0,
             'hold_use': 0.0,
+            'speak_gate': 0.0,
+            'speak_word_id': -1,
+            'speak_word': '',
+            'heard_words': [],
+            'in_water': 0.0,
+            'air_level': 1.0,
             'motor': [0.0] * 8,
             'z_h_2d': [0.0, 0.0],
         }
@@ -183,6 +192,7 @@ class TelemetryStore:
         real_fovea: Optional[torch.Tensor] = None,
         real_periph: Optional[torch.Tensor] = None,
         dream_preview: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        audio_fft: Optional[torch.Tensor] = None,
         client_connected: bool = False,
     ) -> Dict[str, Any]:
         now = time.time()
@@ -245,6 +255,12 @@ class TelemetryStore:
                 'yaw_spin_ema': round(float(telemetry.yaw_spin_ema), 5),
                 'hold_attack': round(float(telemetry.hold_attack), 5),
                 'hold_use': round(float(telemetry.hold_use), 5),
+                'speak_gate': round(float(telemetry.speak_gate), 5),
+                'speak_word_id': int(telemetry.speak_word_id),
+                'speak_word': word_id_to_text(int(telemetry.speak_word_id)) or '',
+                'heard_words': decode_active_audio_words(audio_fft, threshold=0.35),
+                'in_water': round(float(telemetry.in_water), 3),
+                'air_level': round(float(telemetry.air_level), 4),
                 'motor': [
                     round(float(cmd.d_yaw), 4),
                     round(float(cmd.d_pitch), 4),
@@ -261,6 +277,25 @@ class TelemetryStore:
             self._history.append(point)
             if zh_2d is not None:
                 self._zh_trail.append(zh_2d)
+            heard_tuple = tuple(point['heard_words'])
+            if heard_tuple and heard_tuple != self._last_heard_set:
+                self._vocal_events.append({
+                    'ts': point['ts'],
+                    'tick': point['tick'],
+                    'role': 'heard',
+                    'text': ' '.join(heard_tuple),
+                    'gate': point['speak_gate'],
+                })
+            self._last_heard_set = heard_tuple
+            if point['speak_word']:
+                self._vocal_events.append({
+                    'ts': point['ts'],
+                    'tick': point['tick'],
+                    'role': 'spoken',
+                    'text': point['speak_word'],
+                    'word_id': point['speak_word_id'],
+                    'gate': point['speak_gate'],
+                })
             self._meta['client_connected'] = bool(client_connected)
             if encoded_images is not None:
                 for k, v in encoded_images.items():
@@ -295,6 +330,7 @@ class TelemetryStore:
                 'world_speed': world,
                 'latest': dict(self._latest),
                 'zh_trail': list(self._zh_trail),
+                'vocal_events': list(self._vocal_events),
             }
             if include_history:
                 out['history'] = list(self._history)

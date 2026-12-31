@@ -11,6 +11,8 @@ PYTHON_BIN="${ZEROBP_PYTHON:-/home/lshan/.venv-moemem-v100/bin/python}"
 JDK21_HOME="${ZEROBP_JAVA_HOME:-$HOME/.local/jdks/jdk-21}"
 JAVA_BIN="$JDK21_HOME/bin/java"
 BRAIN_USERNAME="${ZEROBP_USERNAME:-LivingBrain}"
+TUTOR_USERNAME="${ZEROBP_TUTOR_USERNAME:-Tutor}"
+ENABLE_TUTOR="${ZEROBP_ENABLE_TUTOR:-1}"
 SPRINT_TPS="${ZEROBP_SPRINT_TPS:-100}"
 RETINA_MODE="${ZEROBP_RETINA_MODE:-v1_prewired}"
 EXTRA_BRAIN_ARGS="${ZEROBP_BRAIN_ARGS:-}"
@@ -90,6 +92,7 @@ else
     --rcon-port 25575 \
     --rcon-password "$RCON_PASSWORD" \
     --brain-username "$BRAIN_USERNAME" \
+    --npc-usernames "$TUTOR_USERNAME" \
     --sprint-tps "$SPRINT_TPS" \
     --monitor-url "http://127.0.0.1:$(cat "$RUN_DIR/monitor_port" 2>/dev/null || echo "$MONITOR_PORT")/api/snapshot" \
     --server-log "$SRV_DIR/logs/latest.log" \
@@ -149,6 +152,27 @@ else
       > "$LOG_DIR/mc_client.log" 2>&1 < /dev/null &
     echo $! > "$RUN_DIR/mc_client.pid"
     popd >/dev/null
+  fi
+fi
+
+# 5) Start external 24x7 Digital Nanny NPC (Tutor) — strictly independent external world entity
+if [ "$ENABLE_TUTOR" = "1" ]; then
+  if is_alive "$RUN_DIR/tutor_npc.pid"; then
+    echo "[start] tutor_npc already running (pid $(cat "$RUN_DIR/tutor_npc.pid"))"
+  else
+    echo "[start] Starting external Digital Nanny NPC ($TUTOR_USERNAME)..."
+    PYTHONPATH="$REPO_ROOT" nohup "$PYTHON_BIN" -u -m deploy.tutor_npc.tutor_daemon \
+      --mc-host 127.0.0.1 \
+      --mc-port 25565 \
+      --rcon-host 127.0.0.1 \
+      --rcon-port 25575 \
+      --rcon-password "$RCON_PASSWORD" \
+      --tutor-username "$TUTOR_USERNAME" \
+      --brain-username "$BRAIN_USERNAME" \
+      --speak-cooldown 5.0 \
+      --server-log "$SRV_DIR/logs/latest.log" \
+      > "$LOG_DIR/tutor_npc.log" 2>&1 < /dev/null &
+    echo $! > "$RUN_DIR/tutor_npc.pid"
   fi
 fi
 

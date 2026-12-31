@@ -38,6 +38,7 @@ class SensoryPacket:
     intero: Optional[torch.Tensor] = None          # [D_intero] in [0, 1]
     direct_sensory: Optional[torch.Tensor] = None  # [D_in] for synthetic stream tests
     tick_id: int = 0
+    supports_lbm2: bool = False                    # LBS1 flag bit 1: client accepts LBM2 vocal packets
 
 
 @dataclass
@@ -55,6 +56,8 @@ class MotorCommand:
     sneak: float = 0.0        # [0, 1] sneak trigger probability
     attack: float = 0.0       # [0, 1] primary hand (mine/hit)
     use: float = 0.0          # [0, 1] secondary hand (eat/use/place)
+    speak_word_id: int = -1   # [-1=silence, 0..31=proto-language word ID]
+    speak_gate: float = 0.0   # [0, 1] vocal cortex speaking gate tension
 
     def to_tensor(self, device: Optional[torch.device] = None, dtype: torch.dtype = torch.float32) -> torch.Tensor:
         return torch.tensor(
@@ -113,5 +116,9 @@ class BrainTelemetry:
     yaw_spin_ema: float = 0.0
     hold_attack: float = 0.0
     hold_use: float = 0.0
+    speak_gate: float = 0.0
+    speak_word_id: int = -1
+    in_water: float = 0.0
+    air_level: float = 1.0
     predicted_sensory: Optional[torch.Tensor] = field(default=None, repr=False)
     z_h_snapshot: Optional[torch.Tensor] = field(default=None, repr=False)

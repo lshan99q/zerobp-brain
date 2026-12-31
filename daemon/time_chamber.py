@@ -270,8 +270,11 @@ class TimeChamberController:
         resp = self.rcon.command('list')
         players = parse_list_players(resp)
         brain_lower = self.args.brain_username.lower()
+        npc_set = {
+            u.strip().lower() for u in str(getattr(self.args, 'npc_usernames', 'Tutor')).split(',') if u.strip()
+        }
         brain_online = any(p.lower() == brain_lower for p in players)
-        humans = [p for p in players if p.lower() != brain_lower]
+        humans = [p for p in players if p.lower() != brain_lower and p.lower() not in npc_set]
         human_online = len(humans) > 0
         now = time.monotonic()
 
@@ -336,6 +339,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument('--rcon-port', type=int, default=25575)
     p.add_argument('--rcon-password', default='zerobp_rcon_2026')
     p.add_argument('--brain-username', default='LivingBrain')
+    p.add_argument('--npc-usernames', default='Tutor', help='Comma-separated external NPC usernames ignored as human players')
     p.add_argument('--normal-tps', type=float, default=20.0)
     p.add_argument('--sprint-tps', type=float, default=100.0, help='Max Hyperbolic Time Chamber TPS (40..200)')
     p.add_argument('--min-sprint-tps', type=float, default=25.0, help='Min adaptive sprint TPS floor')

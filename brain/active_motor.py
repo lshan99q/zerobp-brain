@@ -69,6 +69,7 @@ class ActiveInferenceMotor:
         self._prev_fe_ext = torch.zeros((), device=self.device, dtype=self.dtype)
         self.yaw_spin_ema_t = torch.zeros((), device=self.device, dtype=self.dtype)
         self._zero_scalar = torch.zeros((), device=self.device, dtype=self.dtype)
+        self._one_scalar = torch.ones((), device=self.device, dtype=self.dtype)
 
         # Preallocated GPU channel masks & blending weights (CUDA-Graph safe)
         self._neck_mask = torch.zeros(self.out_dim, device=self.device, dtype=self.dtype)
@@ -78,6 +79,9 @@ class ActiveInferenceMotor:
         if self.out_dim >= 2:
             self._camera_mask[0] = 1.0
             self._camera_mask[1] = 1.0
+        self._jump_mask = torch.zeros(self.out_dim, device=self.device, dtype=self.dtype)
+        if self.out_dim > 4:
+            self._jump_mask[4] = 1.0
         self._attack_mask = torch.zeros(self.out_dim, device=self.device, dtype=self.dtype)
         self._use_mask = torch.zeros(self.out_dim, device=self.device, dtype=self.dtype)
         if self.out_dim > 6:
@@ -238,6 +242,9 @@ class ActiveInferenceMotor:
         has_vision: bool = False,
         keys_L: torch.Tensor | None = None,
         keys_H: torch.Tensor | None = None,
+        in_water: torch.Tensor | float | None = None,
+        vy: torch.Tensor | float | None = None,
+        air: torch.Tensor | float | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Zero-sync 3-factor + BDH sparse motor step returning (motor_state, fe_intero_eff, yaw_spin_ema)."""
         cfg = self.cfg
@@ -246,6 +253,10 @@ class ActiveInferenceMotor:
         fe_ext_t = self._as_scalar_t(fe_ext)
         pitch_t = self._as_scalar_t(pitch_norm).clamp(-1.0, 1.0)
         rich_t = self._as_scalar_t(vis_richness)
+        in_water_t = self._as_scalar_t(in_water)
+        vy_t = self._as_scalar_t(vy)
+        air_t = self._one_scalar if air is None else self._as_scalar_t(air).clamp(0.0, 1.0)
+        in_water_gate = (in_water_t > 0.5).to(self.dtype)
 
         # Compute biological effective interoceptive discomfort (pure GPU)
         if not is_dreaming:
@@ -260,11 +271,19 @@ class ActiveInferenceMotor:
             else:
                 boredom_discomfort = self._zero_scalar
 
+            # WP-3B: Instant underwater sinking/stagnation strain (closes 40-60 tick drowning delay)
+            submerge_strain = (
+                in_water_gate
+                * F.relu(-vy_t + cfg.water_vy_target)
+                * (1.0 + 2.0 * (1.0 - air_t))
+            )
+
             fe_intero_eff = (
                 fe_int_t
                 + cfg.neck_strain_weight * neck_strain
                 + cfg.vestibular_dizzy_weight * dizzy_cost
                 + boredom_discomfort
+                + cfg.water_submerge_weight * submerge_strain
             )
         else:
             fe_intero_eff = fe_int_t
@@ -292,6 +311,7 @@ class ActiveInferenceMotor:
             active_sig = (intrinsic_signal.abs() > 1e-5).to(self.dtype)
             self.W_motor.add_(self.e_motor * (cfg.eta_motor * intrinsic_signal * active_sig))
             self.W_motor[:, :2].mul_(cfg.camera_weight_decay)
+            self.b_hold.mul_(cfg.b_hold_online_decay)
             normalize_rows_t_(self.W_motor.T, cfg.max_weight_norm)
 
         self._prev_fe_intero_eff.copy_(fe_intero_eff)
@@ -353,7 +373,21 @@ class ActiveInferenceMotor:
             (att_hold_on * cfg.hold_drive_boost) * self._attack_mask
             + (use_hold_on * cfg.hold_drive_boost) * self._use_mask
         )
-        raw_act = raw_drive + noise - neck_pull * self._neck_mask + hold_boost
+        # WP-3B: Mammalian brainstem underwater kicking reflex (keeps head above water while cortex learns)
+        need_kick = ((air_t < cfg.water_reflex_air_thresh) | (vy_t <= cfg.water_reflex_vy_thresh)).to(self.dtype)
+        water_kick_bias = (
+            cfg.water_reflex_gain
+            * in_water_gate
+            * need_kick
+            * (0.4 + 1.2 * (1.0 - air_t) + F.relu(-vy_t))
+        )
+        raw_act = (
+            raw_drive
+            + noise
+            - neck_pull * self._neck_mask
+            + hold_boost
+            + water_kick_bias * self._jump_mask
+        )
 
         # First 4 DOFs are signed [-1, 1] (d_yaw, d_pitch, move_fb, move_lr)
         # Last 4 DOFs are probabilities [0, 1] (jump, sneak, attack, use)
@@ -397,6 +431,9 @@ class ActiveInferenceMotor:
         has_vision: bool = False,
         keys_L: torch.Tensor | None = None,
         keys_H: torch.Tensor | None = None,
+        in_water: torch.Tensor | float | None = None,
+        vy: torch.Tensor | float | None = None,
+        air: torch.Tensor | float | None = None,
     ) -> MotorCommand:
         """Update motor synapses via 3-factor intrinsic drive and emit damped muscles."""
         motor_vec, _, _ = self.step_tensors(
@@ -411,6 +448,9 @@ class ActiveInferenceMotor:
             has_vision=has_vision,
             keys_L=keys_L,
             keys_H=keys_H,
+            in_water=in_water,
+            vy=vy,
+            air=air,
         )
         return MotorCommand.from_tensor(motor_vec)
 
