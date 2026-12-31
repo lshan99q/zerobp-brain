@@ -84,8 +84,13 @@ class BrainConfig:
     # --- WP-3A BDH Sparse Associative Motor Memory & Basal Ganglia Sustained Hold ---
     hold_dim: int = 2
     eta_motor_sparse: float = 0.22
-    alpha_motor_sparse: float = 1e-5
+    alpha_motor_sparse: float = 3e-6
     motor_sparse_max_val: float = 8.0
+    # WP-3A+ scarce active-action positive-sample salience calibration (imitate_tensors only)
+    imitate_pos_weight_jump: float = 3.5
+    imitate_pos_weight_sneak: float = 2.5
+    imitate_pos_weight_use: float = 2.5
+    imitate_pos_weight_hold_use: float = 2.5
     motor_sparse_scale: float = 1.0
     eta_motor_imitate_slow: float = 0.025
     hold_gate_threshold: float = 0.55

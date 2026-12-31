@@ -107,6 +107,17 @@ class ActiveInferenceMotor:
         # Sigmoid channels have derivative <= 0.25; 2.0x gain keeps 2.0 * 0.25 * eta_eff <= 0.425 < 1
         gains = [1.0] * min(4, self.out_dim) + [2.0] * (self.total_dim - min(4, self.out_dim))
         self._imitate_gain_10 = torch.tensor(gains, device=self.device, dtype=self.dtype)
+        # WP-3A+ scarce positive-sample salience weights [10]: boost jump/sneak/use/hold_use when target > 0.5
+        pos_sal = [1.0] * self.total_dim
+        if self.total_dim > 4:
+            pos_sal[4] = float(cfg.imitate_pos_weight_jump)
+        if self.total_dim > 5:
+            pos_sal[5] = float(cfg.imitate_pos_weight_sneak)
+        if self.total_dim > 7:
+            pos_sal[7] = float(cfg.imitate_pos_weight_use)
+        if self.total_dim > 9:
+            pos_sal[9] = float(cfg.imitate_pos_weight_hold_use)
+        self._pos_salience_10 = torch.tensor(pos_sal, device=self.device, dtype=self.dtype)
 
     @property
     def yaw_spin_ema(self) -> float:
@@ -199,32 +210,39 @@ class ActiveInferenceMotor:
             active = (err_mse >= cfg.error_deadzone).to(self.dtype)
             mod_t = self._as_scalar_t(modulator)
 
-            # Lyapunov-stable Delta-Rule step strictly capped <= 0.85
-            eta_eff = (cfg.eta_motor_sparse * (0.5 + 0.5 * mod_t)).clamp(max=0.85) * active
+            # WP-3A+ scarce active-action positive-sample salience calibration (pure GPU, zero sync)
+            is_pos_10 = (target_10 > 0.5).to(self.dtype)
+            salience_10 = 1.0 + (self._pos_salience_10 - 1.0) * is_pos_10
+
+            # Lyapunov-stable Delta-Rule step: per-channel eta_eff_vec strictly capped <= 0.85
+            eta_base = cfg.eta_motor_sparse * (0.5 + 0.5 * mod_t)
+            eta_eff_vec = (eta_base * salience_10).clamp(max=0.85) * active
             alpha_eff = (cfg.alpha_motor_sparse * (0.5 + 0.5 * mod_t)) * active
             scaled_delta = delta_a * self._imitate_gain_10
+            sparse_step = scaled_delta * eta_eff_vec
 
             self.M_motor_L.mul_(1.0 - alpha_eff)
             self.M_motor_H.mul_(1.0 - alpha_eff)
-            self.M_motor_L.add_(torch.einsum("d,hk->hdk", scaled_delta, keys_L) * eta_eff)
-            self.M_motor_H.add_(torch.einsum("d,hk->hdk", scaled_delta, keys_H) * eta_eff)
+            self.M_motor_L.add_(torch.einsum("d,hk->hdk", sparse_step, keys_L))
+            self.M_motor_H.add_(torch.einsum("d,hk->hdk", sparse_step, keys_H))
             self.M_motor_L.clamp_(-cfg.motor_sparse_max_val, cfg.motor_sparse_max_val)
             self.M_motor_H.clamp_(-cfg.motor_sparse_max_val, cfg.motor_sparse_max_val)
 
-            # Slow local outer-product distillation into W_motor & W_hold with norm guard
+            # Slow local outer-product distillation into W_motor & W_hold with salience & norm guard
             z_norm = (z_cat * z_cat).sum() + 1.0
             zh_norm = (z_H * z_H).sum() + 1.0
             slow_lr = cfg.eta_motor_imitate_slow * active
+            slow_delta = scaled_delta * salience_10
             self.W_motor.add_(
-                torch.outer(z_cat, scaled_delta[: self.out_dim]) * (slow_lr / z_norm)
+                torch.outer(z_cat, slow_delta[: self.out_dim]) * (slow_lr / z_norm)
             )
             self.W_hold.add_(
-                torch.outer(z_H, scaled_delta[self.out_dim :]) * (slow_lr / zh_norm)
+                torch.outer(z_H, slow_delta[self.out_dim :]) * (slow_lr / zh_norm)
             )
-            self.b_motor.add_(scaled_delta[: self.out_dim] * slow_lr).clamp_(-2.5, 2.5)
+            self.b_motor.add_(slow_delta[: self.out_dim] * slow_lr).clamp_(-2.5, 2.5)
             if self.out_dim > 4:
                 self.b_motor[4].clamp_(min=cfg.jump_bias_min)
-            self.b_hold.add_(scaled_delta[self.out_dim :] * slow_lr).clamp_(-2.5, 2.5)
+            self.b_hold.add_(slow_delta[self.out_dim :] * slow_lr).clamp_(-2.5, 2.5)
             normalize_rows_t_(self.W_motor.T, cfg.max_weight_norm)
             normalize_rows_t_(self.W_hold.T, cfg.max_weight_norm)
 

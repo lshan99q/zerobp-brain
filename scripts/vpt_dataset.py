@@ -37,6 +37,15 @@ import torch
 LOGGER = logging.getLogger(__name__)
 
 VPT_INDEX_URL = "https://openaipublic.blob.core.windows.net/minecraft-rl/snapshots/all_10xx_Jun_29.json"
+VPT_MULTI_SOURCES: dict[str, str] = {
+    "10xx": "https://openaipublic.blob.core.windows.net/minecraft-rl/snapshots/all_10xx_Jun_29.json",
+    "8xx": "https://openaipublic.blob.core.windows.net/minecraft-rl/snapshots/all_8xx_Jun_29.json",
+    "6xx": "https://openaipublic.blob.core.windows.net/minecraft-rl/snapshots/all_6xx_Jun_29.json",
+}
+# Interleave pattern per 10 training slots: 5x 10xx (50%) + 3x 8xx (30%) + 2x 6xx (20%)
+DEFAULT_SOURCE_PATTERN: Tuple[str, ...] = (
+    "10xx", "8xx", "10xx", "6xx", "10xx", "8xx", "10xx", "8xx", "10xx", "6xx",
+)
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "zerobp-brain" / "vpt"
 
 # Exact LivingBodyMod / BodyConfig physical calibration
@@ -49,6 +58,16 @@ VPT_HEIGHT: int = 360
 
 
 @dataclass(frozen=True)
+class VPTClipSpec:
+    """Remote/local candidate clip specification from a specific VPT source index."""
+
+    source: str
+    basedir: str
+    relpath: str
+    clip_id: str
+
+
+@dataclass(frozen=True)
 class VPTClip:
     """Local cached pair of synchronized 360p MP4 and 20Hz JSONL."""
 
@@ -56,6 +75,7 @@ class VPTClip:
     mp4_path: Path
     jsonl_path: Path
     relpath: str
+    source: str = "10xx"
 
 
 @dataclass(frozen=True)
@@ -296,11 +316,16 @@ def _probe_mp4_valid(mp4_path: Path) -> bool:
         return False
 
 
-def fetch_vpt_index(cache_dir: Path = DEFAULT_CACHE_DIR, index_url: str = VPT_INDEX_URL) -> dict:
-    """Download or read cached OpenAI VPT 10.0 index JSON."""
+def fetch_vpt_index(
+    cache_dir: Path = DEFAULT_CACHE_DIR,
+    index_url: str = VPT_INDEX_URL,
+    filename: Optional[str] = None,
+) -> dict:
+    """Download or read a cached OpenAI VPT index JSON."""
     cache_dir = Path(cache_dir).expanduser()
     cache_dir.mkdir(parents=True, exist_ok=True)
-    idx_path = cache_dir / "all_10xx_Jun_29.json"
+    fname = filename or Path(index_url).name or "all_10xx_Jun_29.json"
+    idx_path = cache_dir / fname
     if not idx_path.exists() or idx_path.stat().st_size < 1024:
         ok = _download_file(index_url, idx_path, timeout_sec=60.0, min_bytes=1024)
         if not ok:
@@ -313,6 +338,7 @@ def _download_single_clip(
     relpath: str,
     clips_dir: Path,
     min_valid_frames: int = 300,
+    source: str = "10xx",
 ) -> Optional[VPTClip]:
     if not relpath.endswith(".mp4"):
         return None
@@ -328,14 +354,23 @@ def _download_single_clip(
     actions = load_vpt_actions(jsonl_path)
     valid_cnt = sum(1 for a in actions if a.valid)
     if valid_cnt < min_valid_frames:
+        jsonl_path.unlink(missing_ok=True)
         return None
 
     if not _download_file(mp4_url, mp4_path, timeout_sec=120.0, min_bytes=65536):
+        jsonl_path.unlink(missing_ok=True)
         return None
     if not _probe_mp4_valid(mp4_path):
         mp4_path.unlink(missing_ok=True)
+        jsonl_path.unlink(missing_ok=True)
         return None
-    return VPTClip(clip_id=clip_id, mp4_path=mp4_path, jsonl_path=jsonl_path, relpath=relpath)
+    return VPTClip(
+        clip_id=clip_id,
+        mp4_path=mp4_path,
+        jsonl_path=jsonl_path,
+        relpath=relpath,
+        source=source,
+    )
 
 
 def ensure_vpt_clips(
@@ -394,6 +429,298 @@ def ensure_vpt_clips(
                 if len(selected) >= num_clips:
                     break
     return selected
+
+
+def _spread_order(items: Sequence[str], stride: int, offset: int = 0) -> List[str]:
+    n = len(items)
+    if n == 0:
+        return []
+    seen = set()
+    out: List[str] = []
+    for i in range(n):
+        rp = items[(offset + i * stride) % n]
+        if rp not in seen and rp.endswith(".mp4"):
+            seen.add(rp)
+            out.append(rp)
+    return out
+
+
+def plan_multisource_manifest(
+    indices_by_source: dict[str, dict],
+    *,
+    eval_per_source: int = 2,
+    eval_pool_per_source: int = 10,
+    train_pool_size: int = 260,
+    cached_clip_ids: Optional[set[str]] = None,
+    exclude_eval_clip_ids: Optional[set[str]] = None,
+    pattern: Sequence[str] = DEFAULT_SOURCE_PATTERN,
+    stride: int = 19,
+) -> Tuple[dict[str, List[VPTClipSpec]], List[VPTClipSpec]]:
+    """Plan strictly disjoint blind-eval candidate pools and an interleaved 50/30/20 train pool.
+
+    Guarantees zero clip_id overlap between any eval candidate and any train candidate.
+    Existing cached clips are prioritized for training (never leaking into unseen blind eval).
+    """
+    cached = set(cached_clip_ids or ())
+    excl_eval = set(exclude_eval_clip_ids or ()) | cached
+    sources = tuple(s for s in ("10xx", "8xx", "6xx") if s in indices_by_source)
+    if not sources:
+        raise ValueError("indices_by_source must contain at least one of 10xx, 8xx, 6xx")
+
+    eval_candidates: dict[str, List[VPTClipSpec]] = {}
+    eval_reserved_ids: set[str] = set()
+    per_source_train: dict[str, List[VPTClipSpec]] = {}
+
+    for s_idx, src in enumerate(sources):
+        idx = indices_by_source[src]
+        basedir = idx["basedir"]
+        relpaths = idx["relpaths"]
+        # Reserve unseen blind-eval pool from a distinct offset slice (never overlapping cached/prior clips)
+        eval_offset = (len(relpaths) // 2 + 137 * (s_idx + 1)) % max(1, len(relpaths))
+        eval_ordered = _spread_order(relpaths, stride=23, offset=eval_offset)
+        e_list: List[VPTClipSpec] = []
+        for rp in eval_ordered:
+            cid = Path(rp).stem
+            if cid in excl_eval or cid in eval_reserved_ids:
+                continue
+            e_list.append(VPTClipSpec(source=src, basedir=basedir, relpath=rp, clip_id=cid))
+            eval_reserved_ids.add(cid)
+            if len(e_list) >= max(eval_per_source * 3, eval_pool_per_source):
+                break
+        eval_candidates[src] = e_list
+
+        # Build train candidate queue: reuse already-cached valid clips first, then deterministic spread
+        train_ordered = _spread_order(relpaths, stride=stride, offset=7 * s_idx)
+        cached_specs: List[VPTClipSpec] = []
+        fresh_specs: List[VPTClipSpec] = []
+        seen_train_ids: set[str] = set()
+        for rp in train_ordered:
+            cid = Path(rp).stem
+            if cid in eval_reserved_ids or cid in seen_train_ids:
+                continue
+            seen_train_ids.add(cid)
+            spec = VPTClipSpec(source=src, basedir=basedir, relpath=rp, clip_id=cid)
+            if cid in cached:
+                cached_specs.append(spec)
+            else:
+                fresh_specs.append(spec)
+        per_source_train[src] = cached_specs + fresh_specs
+
+    # Interleave training specs following weighted pattern (default 50% 10xx / 30% 8xx / 20% 6xx)
+    valid_pattern = [s for s in pattern if s in per_source_train]
+    if not valid_pattern:
+        valid_pattern = list(sources)
+    cursors = {s: 0 for s in sources}
+    interleaved_train: List[VPTClipSpec] = []
+    seen_global: set[str] = set(eval_reserved_ids)
+    pat_i = 0
+    stalled = 0
+    while len(interleaved_train) < train_pool_size and stalled < len(valid_pattern):
+        src = valid_pattern[pat_i % len(valid_pattern)]
+        pat_i += 1
+        pool = per_source_train[src]
+        picked = None
+        while cursors[src] < len(pool):
+            cand = pool[cursors[src]]
+            cursors[src] += 1
+            if cand.clip_id not in seen_global:
+                seen_global.add(cand.clip_id)
+                picked = cand
+                break
+        if picked is not None:
+            interleaved_train.append(picked)
+            stalled = 0
+        else:
+            stalled += 1
+
+    return eval_candidates, interleaved_train
+
+
+def ensure_multisource_eval_clips(
+    eval_candidates: dict[str, List[VPTClipSpec]],
+    *,
+    eval_per_source: int = 2,
+    cache_dir: Path = DEFAULT_CACHE_DIR,
+    workers: int = 6,
+    min_valid_frames: int = 300,
+) -> List[VPTClip]:
+    """Download and lock fixed cross-source blind evaluation clips (e.g. 10xx*2 + 8xx*2 + 6xx*2)."""
+    clips_dir = Path(cache_dir).expanduser() / "clips"
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    locked: List[VPTClip] = []
+    for src in ("10xx", "8xx", "6xx"):
+        cands = eval_candidates.get(src, [])
+        got: List[VPTClip] = []
+        cursor = 0
+        while len(got) < eval_per_source and cursor < len(cands):
+            need = eval_per_source - len(got)
+            batch = cands[cursor : cursor + (12 if src == "6xx" else max(need * 2, 4))]
+            cursor += len(batch)
+            res_map: dict[str, Optional[VPTClip]] = {}
+            with ThreadPoolExecutor(max_workers=min(workers, len(batch))) as ex:
+                futs = {
+                    ex.submit(
+                        _download_single_clip, sp.basedir, sp.relpath, clips_dir, min_valid_frames, sp.source
+                    ): sp.clip_id
+                    for sp in batch
+                }
+                for fut in as_completed(futs):
+                    cid = futs[fut]
+                    try:
+                        res_map[cid] = fut.result()
+                    except Exception:
+                        res_map[cid] = None
+            for sp in batch:
+                clip = res_map.get(sp.clip_id)
+                if clip is not None:
+                    got.append(clip)
+                    if len(got) >= eval_per_source:
+                        break
+        if len(got) < eval_per_source:
+            raise RuntimeError(f"Only fetched {len(got)}/{eval_per_source} blind eval clips for source {src}")
+        locked.extend(got)
+    return locked
+
+
+class VPTPrefetchStreamer:
+    """Background multi-threaded VPT downloader that feeds interleaved 50/30/20 clips on-the-fly with bounded disk."""
+
+    def __init__(
+        self,
+        specs: Sequence[VPTClipSpec],
+        *,
+        target_clips: int,
+        cache_dir: Path = DEFAULT_CACHE_DIR,
+        workers: int = 8,
+        prefetch_clips: int = 6,
+        min_valid_frames: int = 300,
+        protected_clip_ids: Optional[set[str]] = None,
+        evict_after_consume: bool = True,
+        pattern: Sequence[str] = DEFAULT_SOURCE_PATTERN,
+    ) -> None:
+        self.specs = list(specs)
+        self.target_clips = int(target_clips)
+        self.clips_dir = Path(cache_dir).expanduser() / "clips"
+        self.clips_dir.mkdir(parents=True, exist_ok=True)
+        self.workers = max(1, int(workers))
+        self.min_valid_frames = int(min_valid_frames)
+        self.protected_clip_ids = set(protected_clip_ids or ())
+        self.evict_after_consume = bool(evict_after_consume)
+        self.pattern = tuple(pattern) or DEFAULT_SOURCE_PATTERN
+        self._q: queue.Queue[Optional[VPTClip]] = queue.Queue(maxsize=max(2, int(prefetch_clips)))
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self.skipped_count = 0
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="vpt-prefetch", daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+
+    def _run(self) -> None:
+        # Bucket specs by source so high-404 sources (e.g. 6xx) refill cleanly to maintain 50/30/20 ratio
+        pools: dict[str, List[VPTClipSpec]] = {}
+        for sp in self.specs:
+            pools.setdefault(sp.source, []).append(sp)
+        cursors = {s: 0 for s in pools}
+        ready_by_src: dict[str, List[VPTClip]] = {s: [] for s in pools}
+        produced = 0
+        pat_idx = 0
+        try:
+            with ThreadPoolExecutor(max_workers=self.workers) as ex:
+                while not self._stop.is_set() and produced < self.target_clips:
+                    # Refill whichever sources in the next 6 pattern slots have empty ready buffers
+                    batch: List[VPTClipSpec] = []
+                    wanted_srcs: List[str] = []
+                    for look in range(min(8, self.target_clips - produced)):
+                        s = self.pattern[(pat_idx + look) % len(self.pattern)]
+                        if s in pools and s not in wanted_srcs and len(ready_by_src[s]) < 2:
+                            wanted_srcs.append(s)
+                    if not wanted_srcs:
+                        wanted_srcs = [s for s in pools if len(ready_by_src[s]) == 0 and cursors[s] < len(pools[s])]
+                    for s in wanted_srcs:
+                        # Pull extra candidates for 6xx since ~75% of 6xx links are 404s
+                        grab = 8 if s == "6xx" else 3
+                        while grab > 0 and cursors[s] < len(pools[s]) and len(batch) < max(self.workers * 2, 10):
+                            batch.append(pools[s][cursors[s]])
+                            cursors[s] += 1
+                            grab -= 1
+                    if batch:
+                        futs = {
+                            ex.submit(
+                                _download_single_clip,
+                                sp.basedir,
+                                sp.relpath,
+                                self.clips_dir,
+                                self.min_valid_frames,
+                                sp.source,
+                            ): sp
+                            for sp in batch
+                        }
+                        res: dict[str, Optional[VPTClip]] = {}
+                        for fut in as_completed(futs):
+                            sp = futs[fut]
+                            try:
+                                res[sp.clip_id] = fut.result()
+                            except Exception:
+                                res[sp.clip_id] = None
+                        for sp in batch:
+                            clip = res.get(sp.clip_id)
+                            if clip is None:
+                                self.skipped_count += 1
+                            else:
+                                ready_by_src[sp.source].append(clip)
+
+                    # Emit ready clips strictly following the interleaved pattern
+                    emitted_any = False
+                    while not self._stop.is_set() and produced < self.target_clips:
+                        target_src = self.pattern[pat_idx % len(self.pattern)]
+                        if target_src in ready_by_src and ready_by_src[target_src]:
+                            clip = ready_by_src[target_src].pop(0)
+                            pat_idx += 1
+                        elif target_src not in pools or cursors[target_src] >= len(pools[target_src]):
+                            # Source completely exhausted; advance pattern to next available source
+                            pat_idx += 1
+                            if all(cursors[s] >= len(pools[s]) and not ready_by_src[s] for s in pools):
+                                break
+                            continue
+                        else:
+                            break
+                        while not self._stop.is_set():
+                            try:
+                                self._q.put(clip, timeout=0.25)
+                                produced += 1
+                                emitted_any = True
+                                break
+                            except queue.Full:
+                                continue
+                    if not emitted_any and not batch:
+                        break
+        finally:
+            while True:
+                try:
+                    self._q.put(None, timeout=0.2)
+                    break
+                except queue.Full:
+                    if self._stop.is_set():
+                        break
+
+    def next_clip(self) -> Optional[VPTClip]:
+        return self._q.get()
+
+    def release_clip(self, clip: VPTClip) -> None:
+        """Free disk space after consuming a non-protected newly-downloaded training clip."""
+        if not self.evict_after_consume:
+            return
+        if clip.clip_id in self.protected_clip_ids:
+            return
+        clip.mp4_path.unlink(missing_ok=True)
+        clip.jsonl_path.unlink(missing_ok=True)
 
 
 def iter_mp4_frames_rgb24(

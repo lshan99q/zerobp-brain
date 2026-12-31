@@ -30,9 +30,14 @@ from brain.living_brain import LivingBrain
 from contracts.io_contract import SensoryPacket
 from scripts.vpt_dataset import (
     DEFAULT_CACHE_DIR,
+    VPT_MULTI_SOURCES,
     VPTClip,
+    VPTPrefetchStreamer,
+    ensure_multisource_eval_clips,
     ensure_vpt_clips,
+    fetch_vpt_index,
     iter_vpt_clip,
+    plan_multisource_manifest,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -119,6 +124,7 @@ def _snapshot_brain(brain: LivingBrain) -> Dict[str, Any]:
     return {
         'hierarchy': copy.deepcopy(brain.hierarchy.state_dict()),
         'motor': copy.deepcopy(brain.motor.state_dict()),
+        'vocal': copy.deepcopy(brain.vocal.state_dict()),
         'prev_motor': brain._prev_motor.clone(),
         'plasticity_enabled': brain.cfg.plasticity_enabled,
     }
@@ -127,6 +133,8 @@ def _snapshot_brain(brain: LivingBrain) -> Dict[str, Any]:
 def _restore_brain(brain: LivingBrain, snap: Dict[str, Any]) -> None:
     brain.hierarchy.load_state_dict(snap['hierarchy'])
     brain.motor.load_state_dict(snap['motor'])
+    if 'vocal' in snap:
+        brain.vocal.load_state_dict(snap['vocal'])
     brain._prev_motor.copy_(snap['prev_motor'])
     brain.cfg.plasticity_enabled = bool(snap['plasticity_enabled'])
     brain._invalidate_cuda_graphs()
@@ -387,6 +395,354 @@ def _print_comparison_table(base: Dict[str, Any], post: Dict[str, Any]) -> None:
     print("===================================================================================\n")
 
 
+def _write_json_atomic(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+@torch.no_grad()
+def _watch_single_clip(
+    brain: LivingBrain,
+    clip: VPTClip,
+    dream_ticks: int = 150,
+    max_frames_per_clip: int = 0,
+) -> Dict[str, Any]:
+    """Watch one VPT clip with zero-BP imitate_step followed by silent dreaming consolidation."""
+    brain.cfg.plasticity_enabled = True
+    brain.reset_temporal_context()
+    t_clip = time.perf_counter()
+    clip_valid = 0
+    clip_gui = 0
+    fe_sum = 0.0
+    nan_count = 0
+    dead_l_max = 0
+    dead_h_max = 0
+
+    for frame, act in iter_vpt_clip(clip, max_frames=max_frames_per_clip):
+        if not act.valid:
+            brain.reset_temporal_context()
+            clip_gui += 1
+            continue
+        pkt = SensoryPacket(
+            sensory_present=True,
+            frame_rgb=frame,
+            proprio=torch.tensor(act.proprio_8, dtype=torch.float32),
+            tick_id=act.frame_idx,
+        )
+        _, tel = brain.imitate_step(
+            pkt,
+            act.action_8,
+            is_sustained_attack=act.hold_attack,
+            is_sustained_use=act.hold_use,
+            update_motor=True,
+        )
+        if not math.isfinite(tel.free_energy_ext):
+            nan_count += 1
+        fe_sum += float(tel.free_energy_ext)
+        dead_l_max = max(dead_l_max, int(tel.dead_neurons_l))
+        dead_h_max = max(dead_h_max, int(tel.dead_neurons_h))
+        clip_valid += 1
+
+    for d_idx in range(max(0, dream_ticks)):
+        _, dtel = brain.step(
+            SensoryPacket(sensory_present=False, tick_id=d_idx),
+            return_snapshots=False,
+        )
+        dead_l_max = max(dead_l_max, int(dtel.dead_neurons_l))
+        dead_h_max = max(dead_h_max, int(dtel.dead_neurons_h))
+
+    elapsed = max(1e-6, time.perf_counter() - t_clip)
+    vram_now = _vram_mb(brain.device)
+    return {
+        'clip_id': clip.clip_id,
+        'source': clip.source,
+        'valid_frames': clip_valid,
+        'gui_skipped': clip_gui,
+        'dream_ticks': max(0, dream_ticks),
+        'fe_ext_mean': round(fe_sum / max(1, clip_valid), 6),
+        'elapsed_sec': round(elapsed, 2),
+        'fps': round(clip_valid / elapsed, 2),
+        'vram_mb': round(vram_now, 2),
+        'nan_count': nan_count,
+        'dead_l_max': dead_l_max,
+        'dead_h_max': dead_h_max,
+    }
+
+
+def _print_scaling_table(milestones: Sequence[Dict[str, Any]]) -> None:
+    print("\n====================== WP-3A+ Zero-BP Multi-Source Scaling Curve ======================")
+    hdr = (
+        f"{'Clips':>6} {'Frames':>8} {'fe_ext':>8} {'contMSE':>8} "
+        f"{'yaw_r':>6} {'fb_r':>6} {'jmpF1':>6} {'jmpAUC':>7} {'attF1':>6} {'hAttF1':>7} {'useAUC':>7}"
+    )
+    print(hdr)
+    for m in milestones:
+        ev = m['eval']
+        c = ev['continuous']
+        b = ev['binary']
+        print(
+            f"{m['clips_watched']:6d} {m['cum_valid_frames']:8d} {ev['fe_ext_mean']:8.5f} {ev['cont_mse_mean']:8.5f} "
+            f"{c['d_yaw']['pearson_r']:+6.3f} {c['move_fb']['pearson_r']:+6.3f} "
+            f"{b['jump']['f1']:6.3f} {b['jump']['auc']:7.4f} "
+            f"{b['attack']['f1']:6.3f} {b['hold_attack']['f1']:7.4f} {b['use']['auc']:7.4f}"
+        )
+    print("=======================================================================================\n")
+
+
+def run_multisource_scaling(args: argparse.Namespace) -> None:
+    """WP-3A+ multi-source (50% 10xx / 30% 8xx / 20% 6xx) streaming watch + scaling curve evaluation."""
+    ckpt_path = Path(args.checkpoint).expanduser()
+    cache_dir = Path(args.cache_dir).expanduser()
+    clips_dir = cache_dir / "clips"
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    report_path = Path(args.report_path).expanduser()
+
+    backup_path = ckpt_path.with_name(args.backup_name)
+    if ckpt_path.exists() and not backup_path.exists():
+        shutil.copy2(ckpt_path, backup_path)
+        LOGGER.info("Backed up pre-WP3A+ checkpoint to %s", backup_path)
+
+    # Load existing cached clip IDs so we reuse them for training and exclude them from unseen eval
+    existing_cached = {p.stem for p in clips_dir.glob("*.mp4") if (clips_dir / f"{p.stem}.jsonl").exists()}
+    prior_seen: set[str] = set()
+    prior_report = ckpt_path.parent / "wp3a_vpt_report.json"
+    if prior_report.exists():
+        try:
+            pr = json.loads(prior_report.read_text(encoding="utf-8"))
+            prior_seen.update(pr.get("config", {}).get("train_clips", []))
+        except Exception:
+            pass
+
+    LOGGER.info("Fetching/loading multi-source VPT indices (10xx / 8xx / 6xx)...")
+    indices_by_source: dict[str, dict] = {}
+    for src, url in VPT_MULTI_SOURCES.items():
+        indices_by_source[src] = fetch_vpt_index(cache_dir=cache_dir, index_url=url)
+        LOGGER.info("  source=%s relpaths=%d", src, len(indices_by_source[src].get("relpaths", [])))
+
+    eval_per_src = max(1, int(args.eval_per_source))
+    target_eval_total = eval_per_src * len(indices_by_source)
+    target_train_clips = max(1, int(args.num_clips) - target_eval_total)
+
+    eval_cands, train_specs = plan_multisource_manifest(
+        indices_by_source,
+        eval_per_source=eval_per_src,
+        eval_pool_per_source=max(120, eval_per_src * 40),
+        train_pool_size=max(target_train_clips * 8, 900),
+        cached_clip_ids=existing_cached,
+        exclude_eval_clip_ids=prior_seen,
+        stride=args.stride,
+    )
+
+    LOGGER.info("Locking fixed %d-clip cross-source blind evaluation set (%d per source)...", target_eval_total, eval_per_src)
+    eval_clips = ensure_multisource_eval_clips(
+        eval_cands,
+        eval_per_source=eval_per_src,
+        cache_dir=cache_dir,
+        workers=args.download_workers,
+    )
+    eval_ids = {c.clip_id for c in eval_clips}
+    # Protect blind eval clips + pre-existing cached clips; newly downloaded train clips can be evicted after watch
+    protected_ids = eval_ids | existing_cached
+    LOGGER.info("Locked blind eval set: %s", [(c.source, c.clip_id) for c in eval_clips])
+
+    cfg = BrainConfig.v100_minecraft_720p(device=args.device, dtype=args.dtype)
+    brain = LivingBrain(cfg)
+    if ckpt_path.exists():
+        brain.load_checkpoint(ckpt_path)
+        LOGGER.info(
+            "Loaded WP-3B checkpoint %s (tick=%d, b_motor[4]=%.3f, alpha_sparse=%.1e)",
+            ckpt_path,
+            brain.hierarchy.tick,
+            float(brain.motor.b_motor[4].item()),
+            cfg.alpha_motor_sparse,
+        )
+    else:
+        LOGGER.info("No checkpoint at %s; starting fresh brain", ckpt_path)
+
+    vram_start = _vram_mb(brain.device)
+    vram_peak = vram_start
+    milestones_set = {int(x.strip()) for x in str(args.eval_milestones).split(",") if x.strip()}
+    milestones_log: List[Dict[str, Any]] = []
+    per_clip_logs: List[Dict[str, Any]] = []
+    source_counts: Dict[str, int] = {"10xx": 0, "8xx": 0, "6xx": 0}
+
+    LOGGER.info("Running Milestone 0 (Baseline) blind evaluation on %d unseen cross-source clips...", len(eval_clips))
+    base_eval = evaluate_clips(brain, eval_clips, max_frames_per_clip=args.max_frames_per_clip)
+    vram_peak = max(vram_peak, _vram_mb(brain.device))
+    milestones_log.append({
+        'clips_watched': 0,
+        'cum_valid_frames': 0,
+        'cum_dream_ticks': 0,
+        'elapsed_sec': 0.0,
+        'avg_train_fps': 0.0,
+        'vram_peak_mb': round(vram_peak, 2),
+        'source_counts': dict(source_counts),
+        'eval': base_eval,
+    })
+
+    def _flush_report(final: bool = False) -> None:
+        elapsed_now = max(1e-6, time.perf_counter() - t_train_start)
+        payload = {
+            'status': 'completed' if final else 'in_progress',
+            'config': {
+                'mode': 'wp3a_plus_multisource_scaling',
+                'target_total_clips': int(args.num_clips),
+                'target_train_clips': target_train_clips,
+                'eval_clips': [{'source': c.source, 'clip_id': c.clip_id} for c in eval_clips],
+                'dream_ticks': int(args.dream_ticks),
+                'device': args.device,
+                'dtype': args.dtype,
+                'alpha_motor_sparse': cfg.alpha_motor_sparse,
+                'imitate_pos_weights': {
+                    'jump': cfg.imitate_pos_weight_jump,
+                    'sneak': cfg.imitate_pos_weight_sneak,
+                    'use': cfg.imitate_pos_weight_use,
+                    'hold_use': cfg.imitate_pos_weight_hold_use,
+                },
+                'jump_bias_min': cfg.jump_bias_min,
+                'jump_rest_offset': cfg.jump_rest_offset,
+                'checkpoint': str(ckpt_path),
+                'backup_checkpoint': str(backup_path),
+            },
+            'summary': {
+                'clips_watched': len(per_clip_logs),
+                'total_clips_including_eval': len(per_clip_logs) + len(eval_clips),
+                'source_counts': dict(source_counts),
+                'total_valid_frames': cum_valid_frames,
+                'total_gui_skipped': cum_gui_skipped,
+                'total_dream_ticks': cum_dream_ticks,
+                'train_elapsed_sec': round(elapsed_now, 2),
+                'avg_train_fps': round(cum_valid_frames / elapsed_now, 2) if cum_valid_frames else 0.0,
+                'vram_start_mb': round(vram_start, 2),
+                'vram_peak_mb': round(vram_peak, 2),
+                'vram_end_mb': round(_vram_mb(brain.device), 2),
+                'nan_count': total_nan,
+                'dead_neurons_l_max': dead_l_max,
+                'dead_neurons_h_max': dead_h_max,
+                'final_tick': int(brain.hierarchy.tick),
+                'final_b_motor_jump': round(float(brain.motor.b_motor[4].item()), 5),
+            },
+            'milestones': milestones_log,
+            'clips': per_clip_logs,
+        }
+        _write_json_atomic(report_path, payload)
+
+    cum_valid_frames = 0
+    cum_gui_skipped = 0
+    cum_dream_ticks = 0
+    total_nan = 0
+    dead_l_max = int(base_eval["dead_neurons_l_max"])
+    dead_h_max = int(base_eval["dead_neurons_h_max"])
+    t_train_start = time.perf_counter()
+    _flush_report(final=False)
+
+    streamer = VPTPrefetchStreamer(
+        train_specs,
+        target_clips=target_train_clips,
+        cache_dir=cache_dir,
+        workers=args.download_workers,
+        prefetch_clips=max(4, int(args.prefetch_clips)),
+        protected_clip_ids=protected_ids,
+        evict_after_consume=not bool(args.keep_all_clips),
+    )
+    streamer.start()
+    try:
+        watched = 0
+        while watched < target_train_clips:
+            clip = streamer.next_clip()
+            if clip is None:
+                LOGGER.warning("Prefetch streamer exhausted after %d/%d clips", watched, target_train_clips)
+                break
+            try:
+                st = _watch_single_clip(
+                    brain,
+                    clip,
+                    dream_ticks=args.dream_ticks,
+                    max_frames_per_clip=args.max_frames_per_clip,
+                )
+            finally:
+                streamer.release_clip(clip)
+            watched += 1
+            source_counts[clip.source] = source_counts.get(clip.source, 0) + 1
+            cum_valid_frames += int(st["valid_frames"])
+            cum_gui_skipped += int(st["gui_skipped"])
+            cum_dream_ticks += int(st["dream_ticks"])
+            total_nan += int(st["nan_count"])
+            dead_l_max = max(dead_l_max, int(st["dead_l_max"]))
+            dead_h_max = max(dead_h_max, int(st["dead_h_max"]))
+            vram_peak = max(vram_peak, float(st["vram_mb"]))
+            st["clip_idx"] = watched
+            per_clip_logs.append(st)
+            LOGGER.info(
+                "[%03d/%03d %s] %s valid=%d dream=%d fe=%.5f fps=%.1f cum_frames=%d vram=%.1fMB b_jmp=%.3f",
+                watched,
+                target_train_clips,
+                clip.source,
+                clip.clip_id,
+                st["valid_frames"],
+                st["dream_ticks"],
+                st["fe_ext_mean"],
+                st["fps"],
+                cum_valid_frames,
+                st["vram_mb"],
+                float(brain.motor.b_motor[4].item()),
+            )
+
+            is_final = (watched == target_train_clips)
+            if (watched in milestones_set) or is_final:
+                LOGGER.info("=== Milestone %d clips: running fixed %d-clip cross-source blind eval ===", watched, len(eval_clips))
+                ev = evaluate_clips(brain, eval_clips, max_frames_per_clip=args.max_frames_per_clip)
+                vram_peak = max(vram_peak, _vram_mb(brain.device))
+                dead_l_max = max(dead_l_max, int(ev["dead_neurons_l_max"]))
+                dead_h_max = max(dead_h_max, int(ev["dead_neurons_h_max"]))
+                total_nan += int(ev["nan_count"])
+                el_now = max(1e-6, time.perf_counter() - t_train_start)
+                milestones_log.append({
+                    'clips_watched': watched,
+                    'cum_valid_frames': cum_valid_frames,
+                    'cum_dream_ticks': cum_dream_ticks,
+                    'elapsed_sec': round(el_now, 2),
+                    'avg_train_fps': round(cum_valid_frames / el_now, 2),
+                    'vram_peak_mb': round(vram_peak, 2),
+                    'source_counts': dict(source_counts),
+                    'eval': ev,
+                })
+                _print_scaling_table(milestones_log)
+                if not args.no_save:
+                    brain.reset_temporal_context()
+                    atomic_save_checkpoint(brain, ckpt_path)
+                    ms_ckpt = ckpt_path.with_name(f"checkpoint_vpt_milestone_{watched}.pt")
+                    shutil.copy2(ckpt_path, ms_ckpt)
+                    LOGGER.info("Saved milestone checkpoint %s & updated %s (tick=%d)", ms_ckpt.name, ckpt_path.name, brain.hierarchy.tick)
+                _flush_report(final=is_final)
+    finally:
+        streamer.close()
+
+    # Ensure final evaluation & save even if stream ended early before target_train_clips
+    if not milestones_log or milestones_log[-1]["clips_watched"] != len(per_clip_logs):
+        watched = len(per_clip_logs)
+        ev = evaluate_clips(brain, eval_clips, max_frames_per_clip=args.max_frames_per_clip)
+        el_now = max(1e-6, time.perf_counter() - t_train_start)
+        milestones_log.append({
+            'clips_watched': watched,
+            'cum_valid_frames': cum_valid_frames,
+            'cum_dream_ticks': cum_dream_ticks,
+            'elapsed_sec': round(el_now, 2),
+            'avg_train_fps': round(cum_valid_frames / el_now, 2) if cum_valid_frames else 0.0,
+            'vram_peak_mb': round(vram_peak, 2),
+            'source_counts': dict(source_counts),
+            'eval': ev,
+        })
+        if not args.no_save:
+            brain.reset_temporal_context()
+            atomic_save_checkpoint(brain, ckpt_path)
+    _print_scaling_table(milestones_log)
+    _flush_report(final=True)
+    LOGGER.info("WP-3A+ scaling run complete! Report saved to %s", report_path)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="WP-3A Automated VPT Zero-BP Mirror-Neuron Watch Engine")
     p.add_argument("--num-clips", type=int, default=25)
@@ -401,6 +757,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--download-workers", type=int, default=4)
     p.add_argument("--stride", type=int, default=17)
     p.add_argument("--report-path", type=str, default=str(Path.home() / ".local/share/zerobp-brain/wp3a_vpt_report.json"))
+    p.add_argument("--multi-source", action="store_true", help="WP-3A+ multi-source (50% 10xx / 30% 8xx / 20% 6xx) streaming scaling run")
+    p.add_argument("--eval-per-source", type=int, default=2, help="Fixed blind eval clips per source in --multi-source mode")
+    p.add_argument("--eval-milestones", type=str, default="25,50,75,100", help="Comma-separated train clip milestones for scaling curve eval")
+    p.add_argument("--prefetch-clips", type=int, default=6, help="Background download buffer size in --multi-source mode")
+    p.add_argument("--backup-name", type=str, default="checkpoint_before_vpt120.pt", help="Pre-run backup checkpoint filename")
+    p.add_argument("--keep-all-clips", action="store_true", help="Do not evict newly downloaded train clips after watching")
     p.add_argument("--no-save", action="store_true")
     return p
 
@@ -408,6 +770,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main() -> None:
     args = build_arg_parser().parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if args.multi_source:
+        run_multisource_scaling(args)
+        return
 
     if args.num_clips <= args.eval_clips:
         raise ValueError("--num-clips must be strictly greater than --eval-clips")
