@@ -54,6 +54,8 @@ class ActiveInferenceMotor:
         self.hold_state = torch.zeros(self.hold_dim, device=self.device, dtype=self.dtype)
         # Learnable local tonic resting biases (zero-initialized for bit-exact WP-2.1 compatibility)
         self.b_motor = torch.zeros(self.out_dim, device=self.device, dtype=self.dtype)
+        self.e_bias = torch.zeros(self.out_dim, device=self.device, dtype=self.dtype)
+        self.e_bias_slow = torch.zeros(self.out_dim, device=self.device, dtype=self.dtype)
         self.b_hold = torch.zeros(self.hold_dim, device=self.device, dtype=self.dtype)
 
         # BDH sparse associative motor fast-weight memories: [n_heads, 10, d_k]
@@ -239,10 +241,16 @@ class ActiveInferenceMotor:
             self.W_hold.add_(
                 torch.outer(z_H, slow_delta[self.out_dim :]) * (slow_lr / zh_norm)
             )
-            self.b_motor.add_(slow_delta[: self.out_dim] * slow_lr).clamp_(-2.5, 2.5)
+            # WP-3C: Homeostatic bias relaxation prevents final clips from hijacking tonic bias
+            b_decay = 1.0 - (1.0 - cfg.b_motor_imitate_decay) * active
+            self.b_motor.mul_(b_decay).add_(slow_delta[: self.out_dim] * slow_lr).clamp_(
+                -cfg.b_motor_max_abs, cfg.b_motor_max_abs
+            )
             if self.out_dim > 4:
                 self.b_motor[4].clamp_(min=cfg.jump_bias_min)
-            self.b_hold.add_(slow_delta[self.out_dim :] * slow_lr).clamp_(-2.5, 2.5)
+            self.b_hold.mul_(b_decay).add_(slow_delta[self.out_dim :] * slow_lr).clamp_(
+                -cfg.b_motor_max_abs, cfg.b_motor_max_abs
+            )
             normalize_rows_t_(self.W_motor.T, cfg.max_weight_norm)
             normalize_rows_t_(self.W_hold.T, cfg.max_weight_norm)
 
@@ -358,9 +366,13 @@ class ActiveInferenceMotor:
             combined_trace = self.e_motor + cfg.slow_trace_weight * self.e_motor_slow
             self.W_motor.add_(combined_trace * (cfg.eta_motor * intrinsic_signal * active_sig))
             self.W_motor[:, :2].mul_(cfg.camera_weight_decay)
+            # WP-3C: 3-factor online bias plasticity + biological homeostatic relaxation
+            combined_bias_trace = self.e_bias + cfg.slow_trace_weight * self.e_bias_slow
+            self.b_motor.add_(combined_bias_trace * (cfg.eta_motor_bias * intrinsic_signal * active_sig))
+            self.b_motor.mul_(cfg.b_motor_online_decay).clamp_(-cfg.b_motor_max_abs, cfg.b_motor_max_abs)
             if self.out_dim > 4:
                 self.b_motor[4].clamp_(min=cfg.jump_bias_min)
-            self.b_hold.mul_(cfg.b_hold_online_decay)
+            self.b_hold.mul_(cfg.b_hold_online_decay).clamp_(-cfg.b_motor_max_abs, cfg.b_motor_max_abs)
             normalize_rows_t_(self.W_motor.T, cfg.max_weight_norm)
 
         self._prev_fe_intero_eff.copy_(fe_intero_eff)
@@ -473,6 +485,8 @@ class ActiveInferenceMotor:
         step_trace = torch.outer(z_cat, noise) / z_norm
         self.e_motor.mul_(cfg.trace_decay).add_(step_trace)
         self.e_motor_slow.mul_(cfg.trace_decay_slow).add_(step_trace)
+        self.e_bias.mul_(cfg.trace_decay).add_(noise)
+        self.e_bias_slow.mul_(cfg.trace_decay_slow).add_(noise)
 
         return self.motor_state, fe_intero_eff, self.yaw_spin_ema_t
 
@@ -526,6 +540,8 @@ class ActiveInferenceMotor:
             "W_hold": self.W_hold.clone(),
             "hold_state": self.hold_state.clone(),
             "b_motor": self.b_motor.clone(),
+            "e_bias": self.e_bias.clone(),
+            "e_bias_slow": self.e_bias_slow.clone(),
             "b_hold": self.b_hold.clone(),
             "M_motor_L": self.M_motor_L.clone(),
             "M_motor_H": self.M_motor_H.clone(),
@@ -557,6 +573,14 @@ class ActiveInferenceMotor:
                 self.b_motor[4].clamp_(min=self.cfg.jump_bias_min)
         else:
             self.b_motor.zero_()
+        if "e_bias" in state and tuple(state["e_bias"].shape) == tuple(self.e_bias.shape):
+            self.e_bias.copy_(state["e_bias"])
+        else:
+            self.e_bias.zero_()
+        if "e_bias_slow" in state and tuple(state["e_bias_slow"].shape) == tuple(self.e_bias_slow.shape):
+            self.e_bias_slow.copy_(state["e_bias_slow"])
+        else:
+            self.e_bias_slow.zero_()
         if "b_hold" in state and tuple(state["b_hold"].shape) == tuple(self.b_hold.shape):
             self.b_hold.copy_(state["b_hold"])
         else:

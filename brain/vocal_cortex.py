@@ -55,6 +55,8 @@ class VocalCortex:
         self.last_speak_gate_t = torch.zeros((), device=self.device, dtype=self.dtype)
         self.last_word_id_t = torch.full((), -1.0, device=self.device, dtype=self.dtype)
         self.last_logits = torch.zeros(self.vocab_size, device=self.device, dtype=self.dtype)
+        # WP-3C: Per-word biological firing fatigue (sensory-specific vocal habituation)
+        self.word_fatigue = torch.zeros(self.vocab_size, device=self.device, dtype=self.dtype)
 
         self._prev_fe_intero = torch.zeros((), device=self.device, dtype=self.dtype)
         self._prev_fe_ext = torch.zeros((), device=self.device, dtype=self.dtype)
@@ -77,6 +79,7 @@ class VocalCortex:
         self.last_word_id_t.fill_(-1.0)
         self.e_vocal.zero_()
         self.e_vocal_H.zero_()
+        self.word_fatigue.zero_()
         self._has_prev_t.zero_()
 
     @torch.no_grad()
@@ -112,6 +115,7 @@ class VocalCortex:
         if is_dreaming:
             self.refractory_t.copy_(F.relu(self.refractory_t - 1.0))
             self.heard_tension_t.mul_(0.90)
+            self.word_fatigue.mul_(0.98)
             self.e_vocal.mul_(cfg.vocal_trace_decay)
             self.e_vocal_H.mul_(cfg.vocal_trace_decay)
             if cfg.plasticity_enabled:
@@ -132,11 +136,16 @@ class VocalCortex:
         heard_mask = (aud > cfg.vocal_echo_threshold).to(self.dtype)
         has_heard = heard_mask.max()
 
+        # WP-3C: Exponential recovery of per-word biological vocal fatigue
+        self.word_fatigue.mul_(cfg.vocal_word_fatigue_decay)
+
         # --- Rule 2: 3-Factor Social Reinforcement on prior spoken utterance ---
         if cfg.plasticity_enabled:
             pain_relief = (self._prev_fe_intero - fe_intero_eff).clamp(-1.0, 1.0)
             social_lp = (self._prev_fe_ext - fe_ext).clamp(-0.5, 0.5)
-            social_reply_bonus = 0.30 * has_heard
+            # Attenuate pure reply bonus under vocal fatigue to prevent unrewarded spam loops
+            fatigue_sum = self.word_fatigue.sum()
+            social_reply_bonus = (0.30 * has_heard) / (1.0 + fatigue_sum)
             social_signal = (
                 (pain_relief + 0.35 * social_lp + social_reply_bonus).clamp(-1.0, 1.0)
                 * self._has_prev_t
@@ -144,6 +153,8 @@ class VocalCortex:
             self.W_vocal.add_(self.e_vocal * (cfg.eta_vocal_social * social_signal))
             self.M_vocal_H.add_(self.e_vocal_H * (cfg.eta_vocal_social_sparse * social_signal))
             self.M_vocal_H.clamp_(-cfg.vocal_sparse_max_val, cfg.vocal_sparse_max_val)
+            # Homeostatic tonic vocal bias relaxation (preserves context weights W_vocal & M_vocal)
+            self.b_vocal.mul_(cfg.b_vocal_online_decay).clamp_(-cfg.b_vocal_max_abs, cfg.b_vocal_max_abs)
             normalize_rows_t_(self.W_vocal.T, cfg.max_weight_norm)
 
         self._prev_fe_intero.copy_(fe_intero_eff)
@@ -170,22 +181,23 @@ class VocalCortex:
             ctx_norm = (ctx * ctx).sum() + 1.0
             slow_lr = cfg.eta_vocal_slow * has_heard
             self.W_vocal.add_(torch.outer(ctx, delta_echo) * (slow_lr / ctx_norm))
-            self.b_vocal.add_(delta_echo * (0.25 * slow_lr)).clamp_(-2.0, 2.0)
+            self.b_vocal.add_(delta_echo * (0.25 * slow_lr)).clamp_(-cfg.b_vocal_max_abs, cfg.b_vocal_max_abs)
             normalize_rows_t_(self.W_vocal.T, cfg.max_weight_norm)
 
-        # Refresh clean logits after echoic grounding and add gentle vocal babbling exploration
+        # Refresh clean logits after echoic grounding; apply per-word firing fatigue & babbling exploration
         logits_post, _ = self.compute_logits_clean(z_H, intero, keys_L, keys_H)
+        logits_eff = logits_post - self.word_fatigue
         babble_noise = (
             torch.randn(self.vocab_size, generator=self._noise_gen, device=self.device, dtype=self.dtype)
             * cfg.vocal_babble_std
         )
-        logits_noisy = logits_post + babble_noise
+        logits_noisy = logits_eff + babble_noise
         self.last_logits.copy_(logits_post)
 
         # Update auditory social reply tension (peaks when companion speaks, decays gently)
         self.heard_tension_t.copy_(torch.maximum(self.heard_tension_t * 0.94, has_heard))
 
-        # --- Output 1: speak_gate in [0, 1] with strong silence bias + refractory period ---
+        # --- Output 1: speak_gate in [0, 1] with strong silence bias + refractory + vocal fatigue ---
         ready = (self.refractory_t <= 0.5).to(self.dtype)
         health_d = 1.0 - intero[0].clamp(0.0, 1.0)
         hunger_d = 1.0 - intero[1].clamp(0.0, 1.0)
@@ -194,7 +206,8 @@ class VocalCortex:
         intero_urgency = 1.6 * health_d + 1.2 * hunger_d + 1.6 * air_d + 0.9 * dark_d
         surprise_drive = F.relu(modulator - 0.55) * 1.4
         social_drive = self.heard_tension_t * 1.75
-        recall_conf = F.relu(logits_post.max() - 0.35) * 0.85
+        recall_conf = (F.relu(logits_eff.max() - 0.35) * 0.85).clamp(max=cfg.vocal_recall_conf_max)
+        vocal_effort_fatigue = cfg.vocal_effort_fatigue_weight * self.word_fatigue.sum().clamp(max=4.0)
         gate_noise = torch.randn((), generator=self._noise_gen, device=self.device, dtype=self.dtype)
         # Rare spontaneous infant babbling impulse (~1% tail) so quiet world still yields occasional words
         babble_impulse = F.relu(gate_noise - 2.35) * 1.7
@@ -206,6 +219,7 @@ class VocalCortex:
             + social_drive
             + recall_conf
             + babble_impulse
+            - vocal_effort_fatigue
         )
         speak_gate = torch.sigmoid(raw_gate) * ready
         fire = (speak_gate > cfg.vocal_gate_threshold).to(self.dtype)
@@ -214,8 +228,11 @@ class VocalCortex:
         chosen_idx = torch.argmax(logits_noisy)
         word_id_t = torch.where(fire > 0.5, chosen_idx.to(self.dtype), self._neg_one_scalar)
 
-        # Write eligibility trace for the spoken word (branchless, scaled by fire in {0, 1})
+        # Write eligibility trace & accumulate biological per-word firing fatigue (branchless)
         spoken_one_hot = (self._vocab_indices == chosen_idx).to(self.dtype) * fire
+        self.word_fatigue.add_(spoken_one_hot * cfg.vocal_word_fatigue_step).clamp_(
+            0.0, cfg.vocal_word_fatigue_max
+        )
         ctx_norm = (ctx * ctx).sum() + 1.0
         self.e_vocal.add_(torch.outer(ctx, spoken_one_hot) / ctx_norm)
         self.e_vocal_H.add_(torch.einsum("v,hk->hvk", spoken_one_hot, keys_H))
@@ -237,6 +254,7 @@ class VocalCortex:
             "b_vocal": self.b_vocal.clone(),
             "e_vocal": self.e_vocal.clone(),
             "e_vocal_H": self.e_vocal_H.clone(),
+            "word_fatigue": self.word_fatigue.clone(),
             "refractory": float(self.refractory_t.item()),
             "heard_tension": float(self.heard_tension_t.item()),
         }
@@ -244,7 +262,7 @@ class VocalCortex:
     def load_state_dict(self, state: dict) -> None:
         if not state:
             return
-        for name in ("M_vocal_L", "M_vocal_H", "W_vocal", "b_vocal", "e_vocal", "e_vocal_H"):
+        for name in ("M_vocal_L", "M_vocal_H", "W_vocal", "b_vocal", "e_vocal", "e_vocal_H", "word_fatigue"):
             tensor = getattr(self, name)
             if name in state and tuple(state[name].shape) == tuple(tensor.shape):
                 tensor.copy_(state[name].to(device=self.device, dtype=self.dtype))

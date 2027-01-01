@@ -106,6 +106,11 @@ class BrainConfig:
     water_reflex_air_thresh: float = 0.95
     water_reflex_vy_thresh: float = 0.06
     b_hold_online_decay: float = 0.9998
+    # --- WP-3C Motor & Vocal Tonic Bias Homeostasis (Anti-Lockup) ---
+    b_motor_online_decay: float = 0.9995
+    b_motor_imitate_decay: float = 0.9985
+    b_motor_max_abs: float = 1.2
+    eta_motor_bias: float = 0.008
     # --- WP-3B Unshackled Jump Bias, Dual-Timescale Eligibility & Blocked Exploration ---
     jump_rest_offset: float = -0.4
     jump_bias_min: float = -0.4
@@ -128,6 +133,14 @@ class BrainConfig:
     vocal_trace_decay: float = 0.97
     vocal_sparse_max_val: float = 6.0
     vocal_dream_consolidate: float = 0.001
+    # --- WP-3C Vocal Bias Homeostasis & Per-Word Firing Fatigue ---
+    b_vocal_online_decay: float = 0.9995
+    b_vocal_max_abs: float = 1.2
+    vocal_recall_conf_max: float = 1.5
+    vocal_word_fatigue_step: float = 1.6
+    vocal_word_fatigue_decay: float = 0.9975
+    vocal_word_fatigue_max: float = 6.0
+    vocal_effort_fatigue_weight: float = 0.65
 
     # --- Runtime & V100 Safety ---
     device: str = "cpu"
